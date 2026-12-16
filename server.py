@@ -23,7 +23,9 @@ from contextlib import asynccontextmanager
 from typing import NamedTuple
 
 import structlog
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import ResponseValidationError
+from fastapi.responses import JSONResponse
 from langgraph.types import Command
 from pydantic import ValidationError
 
@@ -66,6 +68,17 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Qwen4 Agent", version="0.1.0", lifespan=lifespan)
 
 
+@app.exception_handler(ResponseValidationError)
+async def response_validation_error(_: Request,
+                                    exc: ResponseValidationError) -> JSONResponse:
+    # response_model=TurnOut rejected the response at serialization time: a
+    # bug in this file, not an agent failure — log it distinctly. (Endpoint-
+    # level ValidationError catches cover the construction path instead.)
+    log.exception("schema_violation", errors=exc.errors())
+    return JSONResponse(status_code=500,
+                        content={"detail": "response schema violation"})
+
+
 # ---------------------------------------------------------------- core
 
 class TurnResult(NamedTuple):
@@ -102,7 +115,9 @@ def run_until_settled(graph, thread_id: str, graph_input) -> TurnResult:
                         events.append(ToolCallEvent(tool=tc["name"], args=tc["args"]))
                     if not msg.tool_calls and msg.content:
                         log.info("response", content=msg.content)
-                        response_text = msg.content
+                        # Coerce (e.g. multimodal content blocks) so a rare
+                        # shape degrades instead of turning into a 500.
+                        response_text = str(msg.content)
                 elif msg.type == "tool":
                     log.debug("tool_result", tool=msg.name,
                               result=str(msg.content)[:500])
@@ -112,7 +127,11 @@ def run_until_settled(graph, thread_id: str, graph_input) -> TurnResult:
     approvals: list[PendingApproval] = []
     for intr in graph.get_state(config).interrupts:
         payload = intr.value if isinstance(intr.value, dict) else {}
-        approvals.append(PendingApproval(id=intr.id, command=payload.get("command")))
+        cmd = payload.get("command")
+        # Coerce rather than 500: keeps the wire a superset of the pre-model
+        # pass-through behavior if a future interrupt carries non-str data.
+        approvals.append(PendingApproval(
+            id=intr.id, command=str(cmd) if cmd is not None else None))
     return TurnResult(response_text=response_text, events=events,
                       approvals=approvals)
 
@@ -154,8 +173,9 @@ def send_message(thread_id: str, body: MessageIn) -> TurnOut:
         result = run_until_settled(
             app.state.graph, thread_id, {"messages": [body.message]})
     except ValidationError:
-        # The response models rejected data we built ourselves: a bug in this
-        # file, not an agent failure — log it distinctly.
+        # A schema model rejected graph output while the turn was collected
+        # (events/approvals/response_text). Serialization-time failures of
+        # response_model itself are handled by the handler above.
         log.exception("schema_violation")
         raise HTTPException(status_code=500,
                             detail="response schema violation")

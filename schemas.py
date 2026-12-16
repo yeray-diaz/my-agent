@@ -11,7 +11,8 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------- requests
 
 class MessageIn(BaseModel):
-    message: str
+    # Reject empty posts at the door instead of burning a graph run on them.
+    message: str = Field(min_length=1)
 
 
 class ApprovalIn(BaseModel):
@@ -64,9 +65,12 @@ class CompleteOut(BaseModel):
 
 class AwaitingApprovalOut(BaseModel):
     status: Literal["awaiting_approval"] = "awaiting_approval"
-    approvals: list[PendingApproval]
+    approvals: list[PendingApproval] = Field(default_factory=list)
     events: list[Event] = Field(default_factory=list)
 
 
 # A turn ends either complete or awaiting approval; discriminated by "status".
+# Endpoints use it both as the explicit response_model (OpenAPI schema +
+# serialization-time validation) and as the return annotation (typing);
+# the overlap is deliberate — the annotation alone would be inferred anyway.
 TurnOut = Annotated[Union[CompleteOut, AwaitingApprovalOut], Field(discriminator="status")]

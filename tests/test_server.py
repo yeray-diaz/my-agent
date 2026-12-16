@@ -77,6 +77,12 @@ def test_message_then_approval_completes(workspace, monkeypatch):
         interrupt = first["approvals"][0]
         assert set(interrupt) == {"id", "command"}
         assert interrupt["command"] == "echo srv-hi"
+        # Exact shape of the Event union member (discriminated by "type").
+        assert first["events"][0] == {
+            "type": "tool_call",
+            "tool": "run_command",
+            "args": {"command": "echo srv-hi"},
+        }
 
         # 2. approve -> resumes and completes
         second = client.post("/sessions/srv-2/approvals",
@@ -84,6 +90,12 @@ def test_message_then_approval_completes(workspace, monkeypatch):
         assert second["status"] == "complete"
         assert set(second) == {"status", "response", "events"}
         assert "srv-hi" in second["response"]
+        # The tool result came back as a tool_result event.
+        result_event = second["events"][0]
+        assert result_event["type"] == "tool_result"
+        assert result_event["tool"] in (None, "run_command")
+        assert "exit code: 0" in result_event["result"]
+        assert "srv-hi" in result_event["result"]
 
 
 def test_session_state_persists_across_messages(workspace, monkeypatch):
