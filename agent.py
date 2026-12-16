@@ -1,45 +1,49 @@
 #!/usr/bin/env python3
 """
-mini-agent — a Claude-Code-style coding agent running on Qwen4 via Ollama.
+Qwen4 coding agent on Ollama, built on LangGraph — with checkpointer + interrupt.
 
-Stdlib only, Python 3.9+. The agent runs in the directory you launch it from
-(its workspace) and can read/write files, search code, and run shell commands.
+- Checkpointer (MongoDB): the graph's full state is saved after every step, so
+  conversations persist and can be resumed by thread id (--session).
+- interrupt(): shell commands pause the graph for approval instead of doing
+  stdin prompts inside the tool. The caller resumes with Command(resume=...).
+- Configuration: typed Pydantic settings (see settings.py), overridable via
+  .env, AGENT_* environment variables, or CLI flags.
 
-Usage:
-  python3 agent.py "your task here"        # single-shot task
-  python3 agent.py                         # interactive REPL
-  python3 agent.py --yes "task"            # skip shell-command confirmation
-  python3 agent.py --think low "task"      # thinking: off|low|high|xhigh
-  python3 agent.py --model qwen4:35b-a3b-dflash2-nvfp4 "task"
+Usage (from the directory the agent should work in):
+  uv run --project my-agent my-agent/agent.py "your task here"
+  uv run --project my-agent my-agent/agent.py --session work
+  ...add --yes / --think off as needed
 """
 from __future__ import annotations
 
 import argparse
-import json
-import os
-import re
-import subprocess
 import sys
-import urllib.error
-import urllib.request
-from pathlib import Path
+import uuid
 
-# ---------------------------------------------------------------- config
+import structlog
+from langchain.agents import create_agent
+from langchain_core.tools import tool
+from langchain_ollama import ChatOllama
+from langgraph.checkpoint.mongodb import MongoDBSaver
+from langgraph.types import Command, interrupt
+from pymongo import MongoClient
 
-OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-if not OLLAMA_HOST.startswith("http"):
-    OLLAMA_HOST = "http://" + OLLAMA_HOST
+import tools
+from logging_config import setup_logging
+from settings import AgentSettings
+from tools import (
+    tool_list_dir,
+    tool_read_file,
+    tool_run_command,
+    tool_search_files,
+    tool_write_file,
+)
 
-MODEL_DEFAULT = "qwen4:35b-a3b-dflash2-nvfp4"
-WORKSPACE = Path.cwd().resolve()
-MAX_TURNS = 40            # max tool-call rounds per task
-MAX_TOOL_OUTPUT = 20_000  # chars of tool output kept in context
-CMD_TIMEOUT = 300         # seconds a shell command may run
-NUM_CTX = 32_768          # context window requested from Ollama
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
-             "dist", "build", ".next", "target"}
-
-SYSTEM_PROMPT = f"""You are a coding agent working autonomously in the directory {WORKSPACE}.
+def system_prompt() -> str:
+    """Build the system prompt. Reads tools.WORKSPACE lazily so a repointed
+    workspace (e.g. monkeypatched in tests) is reflected rather than frozen
+    at import time."""
+    return f"""You are a coding agent working autonomously in the directory {tools.WORKSPACE}.
 You complete tasks by planning your steps and calling tools to read files,
 write code, search, and run commands.
 
@@ -50,302 +54,193 @@ Guidelines:
 - If a task is ambiguous, make a reasonable assumption and state it.
 """
 
+# Set by main(); when True, run_command executes without asking.
+AUTO_YES = False
+
+
 # ---------------------------------------------------------------- tools
 
-def resolve_path(p: str) -> Path:
-    """Resolve a path inside the workspace; reject anything outside it."""
-    path = Path(p)
-    path = (WORKSPACE / path).resolve() if not path.is_absolute() else path.resolve()
-    if not path.is_relative_to(WORKSPACE):
-        raise ValueError(f"path escapes the workspace: {p!r}")
-    return path
+@tool
+def read_file(path: str, offset: int = 1, limit: int = 2000) -> str:
+    """Read a text file. Returns its contents with line numbers."""
+    return tool_read_file({"path": path, "offset": offset, "limit": limit})
 
 
-def truncate(text: str) -> str:
-    if len(text) > MAX_TOOL_OUTPUT:
-        return text[:MAX_TOOL_OUTPUT] + f"\n... [truncated, {len(text)} chars total]"
-    return text
+@tool
+def write_file(path: str, content: str) -> str:
+    """Write content to a file, creating it (and parent dirs) if needed. Overwrites existing files."""
+    return tool_write_file({"path": path, "content": content})
 
 
-def tool_read_file(args: dict) -> str:
-    path = resolve_path(args["path"])
-    if path.is_dir():
-        return "Error: that is a directory — use list_dir instead."
-    offset = int(args.get("offset", 1))
-    limit = int(args.get("limit", 2000))
-    text = path.read_text(encoding="utf-8", errors="replace")
-    lines = text.splitlines()
-    selected = lines[offset - 1: offset - 1 + limit]
-    numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(selected, offset))
-    if len(lines) > offset - 1 + len(selected):
-        numbered += f"\n[{len(lines)} lines total — use offset/limit to see more]"
-    return truncate(numbered)
+@tool
+def list_dir(path: str = ".") -> str:
+    """List the entries of a directory."""
+    return tool_list_dir({"path": path})
 
 
-def tool_write_file(args: dict) -> str:
-    path = resolve_path(args["path"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existed = path.exists()
-    path.write_text(args["content"], encoding="utf-8")
-    rel = path.relative_to(WORKSPACE)
-    return f"{'Overwrote' if existed else 'Created'} {rel} ({len(args['content'])} chars)"
+@tool
+def search_files(pattern: str, path: str = ".") -> str:
+    """Search file contents for a regex pattern. Returns matching lines as path:line: text."""
+    return tool_search_files({"pattern": pattern, "path": path})
 
 
-def tool_list_dir(args: dict) -> str:
-    path = resolve_path(args.get("path", "."))
-    entries = sorted(path.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
-    lines = []
-    for entry in entries[:200]:
-        kind = "dir " if entry.is_dir() else "file"
-        lines.append(f"{kind}  {entry.relative_to(WORKSPACE)}")
-    if len(entries) > 200:
-        lines.append(f"... [{len(entries)} entries total]")
-    return truncate("\n".join(lines)) if lines else "(empty directory)"
+@tool
+def run_command(command: str) -> str:
+    """Run a shell command in the workspace directory and return its output."""
+    if not AUTO_YES:
+        # Pause the graph right here. The state (including this message) is
+        # checkpointed; the caller resumes us with Command(resume=True/False).
+        approved = interrupt({"command": command})
+        if not approved:
+            return ("Error: the user did not approve this command. "
+                    "Do not retry the same command; find another approach.")
+    return tool_run_command({"command": command})
 
 
-def tool_search_files(args: dict) -> str:
-    root = resolve_path(args.get("path", "."))
-    regex = re.compile(args["pattern"])
-    hits = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-        for name in filenames:
-            fpath = Path(dirpath) / name
-            try:
-                if fpath.stat().st_size > 1_000_000:
-                    continue
-                text = fpath.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            for i, line in enumerate(text.splitlines(), 1):
-                if regex.search(line):
-                    hits.append(f"{fpath.relative_to(WORKSPACE)}:{i}: {line.strip()}")
-                    if len(hits) >= 100:
-                        return truncate("\n".join(hits) + "\n[match limit reached]")
-    if not hits:
-        return "No matches."
-    return truncate("\n".join(hits))
+TOOLS = [read_file, write_file, list_dir, search_files, run_command]
 
 
-def tool_run_command(args: dict, confirm) -> str:
-    cmd = args["command"]
-    if not confirm(cmd):
-        return ("Error: the user did not approve this command. "
-                "Do not retry the same command; find another approach.")
+# ---------------------------------------------------------------- driver
+
+def stream_updates(graph, config, graph_input) -> None:
+    """Stream one leg of the turn, logging thinking / tool calls / answers."""
+    log = structlog.get_logger()
+    for step in graph.stream(graph_input, stream_mode="updates", config=config):
+        for node, update in step.items():
+            if node == "__interrupt__":
+                continue  # handled by run_turn() via get_state()
+            for msg in update.get("messages", []):
+                if msg.type == "ai":
+                    reasoning = msg.additional_kwargs.get("reasoning_content")
+                    if reasoning:
+                        text = reasoning if isinstance(reasoning, str) else str(reasoning)
+                        log.debug("thinking", content=text[:500])
+                    for tc in msg.tool_calls or []:
+                        log.info("tool_call", tool=tc["name"], args=tc["args"])
+                    if not msg.tool_calls and msg.content:
+                        log.info("response", content=msg.content)
+                elif msg.type == "tool":
+                    log.debug("tool_result", tool=msg.name,
+                              result=str(msg.content)[:500])
+
+
+def ask_approval(command: str) -> bool:
+    log = structlog.get_logger()
+    if not sys.stdin.isatty():
+        log.warning("approval_denied", reason="non_interactive", command=command)
+        return False
+    log.info("approval_requested", command=command)
     try:
-        proc = subprocess.run(cmd, shell=True, cwd=WORKSPACE,
-                              capture_output=True, text=True, timeout=CMD_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return f"Error: command timed out after {CMD_TIMEOUT}s."
-    out = proc.stdout or ""
-    if proc.stderr:
-        out += ("\n--- stderr ---\n" + proc.stderr)
-    if not out.strip():
-        out = "(no output)"
-    return truncate(f"exit code: {proc.returncode}\n{out}")
+        answer = input(f"  ? run `{command}` ? [y/N] ").strip().lower()
+    except EOFError:
+        answer = ""
+    approved = answer in ("y", "yes")
+    log.info("approval_resolved", command=command, approved=approved)
+    return approved
 
 
-TOOLS = [
-    {"type": "function", "function": {
-        "name": "read_file",
-        "description": "Read a text file. Returns its contents with line numbers.",
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string", "description": "Path relative to the workspace"},
-            "offset": {"type": "integer", "description": "First line to show (1-based)"},
-            "limit": {"type": "integer", "description": "Max lines to show"},
-        }, "required": ["path"]}}},
-    {"type": "function", "function": {
-        "name": "write_file",
-        "description": "Write content to a file, creating it (and parent dirs) if needed. Overwrites existing files.",
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"},
-            "content": {"type": "string"},
-        }, "required": ["path", "content"]}}},
-    {"type": "function", "function": {
-        "name": "list_dir",
-        "description": "List the entries of a directory.",
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string", "description": "Directory relative to the workspace (default: '.')"},
-        }, "required": []}}},
-    {"type": "function", "function": {
-        "name": "search_files",
-        "description": "Search file contents for a regex pattern. Returns matching lines as path:line: text.",
-        "parameters": {"type": "object", "properties": {
-            "pattern": {"type": "string", "description": "Python regular expression"},
-            "path": {"type": "string", "description": "Directory to search (default: '.')"},
-        }, "required": ["pattern"]}}},
-    {"type": "function", "function": {
-        "name": "run_command",
-        "description": "Run a shell command in the workspace directory and return its output. The user may be asked to approve it.",
-        "parameters": {"type": "object", "properties": {
-            "command": {"type": "string"},
-        }, "required": ["command"]}}},
-]
-
-
-def dispatch(name: str, args: dict, confirm) -> str:
-    handlers = {
-        "read_file": lambda a: tool_read_file(a),
-        "write_file": lambda a: tool_write_file(a),
-        "list_dir": lambda a: tool_list_dir(a),
-        "search_files": lambda a: tool_search_files(a),
-        "run_command": lambda a: tool_run_command(a, confirm),
-    }
-    handler = handlers.get(name)
-    if handler is None:
-        return f"Error: unknown tool {name!r}."
-    try:
-        return handler(args)
-    except Exception as exc:  # tool errors go back to the model, not the crash
-        return f"Error: {exc}"
-
-
-# ---------------------------------------------------------------- ollama
-
-def ollama_chat(messages: list, model: str, think: str):
-    """Stream /api/chat. Yields each partial assistant message."""
-    body = {
-        "model": model,
-        "messages": messages,
-        "tools": TOOLS,
-        "stream": True,
-        "think": think,
-        "options": {"num_ctx": NUM_CTX},
-    }
-    req = urllib.request.Request(
-        OLLAMA_HOST + "/api/chat",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=900) as resp:
-        for raw in resp:
-            line = raw.decode("utf-8").strip()
-            if not line:
-                continue
-            chunk = json.loads(line)
-            yield chunk.get("message", {})
-            if chunk.get("done"):
-                break
-
-
-def make_confirm(auto_yes: bool):
-    def confirm(cmd: str) -> bool:
-        if auto_yes:
-            return True
-        if not sys.stdin.isatty():
-            print(style("  x run_command needs --yes when not interactive", "2"), flush=True)
-            return False
-        answer = input(f"  ? run `{cmd}` ? [y/N] ").strip().lower()
-        return answer in ("y", "yes")
-    return confirm
-
-
-def style(text: str, code: str) -> str:
-    return f"\033[{code}m{text}\033[0m" if sys.stdout.isatty() else text
-
-
-# ---------------------------------------------------------------- agent loop
-
-def run_task(user_input: str, model: str, think: str, auto_yes: bool,
-             messages: list) -> None:
-    messages.append({"role": "user", "content": user_input})
-    confirm = make_confirm(auto_yes)
-
-    for _turn in range(MAX_TURNS):
-        content_parts, tool_calls = [], []
-        saw_thinking = False
-        try:
-            for msg in ollama_chat(messages, model, think):
-                if msg.get("thinking"):
-                    if not saw_thinking:
-                        print(style("  thinking...", "2"), flush=True)
-                        saw_thinking = True
-                    sys.stdout.write(style(msg["thinking"], "2"))
-                    sys.stdout.flush()
-                if msg.get("content"):
-                    if saw_thinking:
-                        print("\n", flush=True)
-                        saw_thinking = False
-                    sys.stdout.write(msg["content"])
-                    sys.stdout.flush()
-                    content_parts.append(msg["content"])
-                if msg.get("tool_calls"):
-                    tool_calls = msg["tool_calls"]
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            print(f"\nOllama error {exc.code}: {detail}", file=sys.stderr)
+def run_turn(graph, config, graph_input) -> None:
+    """Run one turn to completion, resolving any approval interrupts."""
+    while True:
+        stream_updates(graph, config, graph_input)
+        state = graph.get_state(config)
+        if not state.interrupts:
             return
-        except urllib.error.URLError:
-            print(f"\nCannot reach Ollama at {OLLAMA_HOST} — is it running? "
-                  f"(ollama serve)", file=sys.stderr)
-            return
-        if saw_thinking:
-            print()
-        elif content_parts:
-            print()
-
-        assistant_msg = {"role": "assistant", "content": "".join(content_parts)}
-        if tool_calls:
-            assistant_msg["tool_calls"] = tool_calls
-        messages.append(assistant_msg)
-
-        if not tool_calls:
-            return  # model produced a final answer — task complete
-
-        for call in tool_calls:
-            fn = call.get("function", {})
-            name = fn.get("name", "?")
-            args = fn.get("arguments", {})
-            if isinstance(args, str):  # some responses hand back raw JSON
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    args = {"_raw": args}
-            brief = json.dumps(args, ensure_ascii=False)
-            print(style(f"  > {name} {brief[:120]}", "36"), flush=True)
-            result = dispatch(name, args, confirm)
-            messages.append({"role": "tool", "content": result, "name": name})
-
-    print(style(f"\n[stopped: hit the {MAX_TURNS}-turn limit]", "33"))
+        resumes = {}
+        for intr in state.interrupts:
+            payload = intr.value if isinstance(intr.value, dict) else {}
+            resumes[intr.id] = ask_approval(payload.get("command", "?"))
+        graph_input = Command(resume=resumes)
 
 
-# ---------------------------------------------------------------- cli
+def build_graph(settings: AgentSettings, model=None, checkpointer=None):
+    """Build the compiled LangGraph agent (model + tools + checkpointer).
+
+    Shared by the CLI (main) and the FastAPI server (server.py). The optional
+    ``model`` and ``checkpointer`` arguments exist for testing; production
+    callers omit them and get ChatOllama + a MongoDB checkpointer.
+    """
+    if model is None:
+        model = ChatOllama(
+            model=settings.model,
+            base_url=settings.ollama_host,
+            num_ctx=settings.num_ctx,
+            reasoning=settings.think,
+        )
+    if checkpointer is None:
+        client = MongoClient(settings.mongodb_uri)
+        checkpointer = MongoDBSaver(client, db_name=settings.mongodb_db)
+    return create_agent(model, TOOLS, system_prompt=system_prompt(),
+                        checkpointer=checkpointer)
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Qwen4 agent on Ollama")
-    parser.add_argument("prompt", nargs="?", help="task to perform (omit for interactive mode)")
-    parser.add_argument("--model", default=MODEL_DEFAULT)
-    parser.add_argument("--think", default="high",
-                        choices=["off", "low", "high", "xhigh"],
-                        help="thinking level (default: high)")
-    parser.add_argument("--yes", action="store_true",
-                        help="auto-approve shell commands (no confirmation)")
+    global AUTO_YES
+    parser = argparse.ArgumentParser(description="Qwen4 agent on Ollama (LangGraph)")
+    parser.add_argument("prompt", nargs="?", help="task to perform (omit for REPL)")
+    parser.add_argument("--model", default=None,
+                        help="override AGENT_MODEL")
+    parser.add_argument("--think", choices=["on", "off"], default=None,
+                        help="override AGENT_THINK (reasoning mode)")
+    parser.add_argument("--yes", action="store_true", default=None,
+                        help="auto-approve shell commands (override AGENT_AUTO_YES)")
+    parser.add_argument("--session", default=None,
+                        help="thread id; reuse a name to resume a past conversation")
     args = parser.parse_args()
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    # Settings come from defaults / .env / AGENT_* env vars; CLI flags win.
+    settings = AgentSettings()
+    if args.model is not None:
+        settings.model = args.model
+    if args.think is not None:
+        settings.think = args.think == "on"
+    if args.yes is not None:
+        settings.auto_yes = args.yes
+
+    setup_logging(settings.log_format, settings.log_level)
+    AUTO_YES = settings.auto_yes
+
+    thread_id = args.session or uuid.uuid4().hex[:12]
+    structlog.contextvars.bind_contextvars(
+        session=thread_id,
+        model=settings.model,
+        workspace=str(tools.WORKSPACE),
+    )
+
+    graph = build_graph(settings)
+
+    log = structlog.get_logger()
+    log.info("agent_start",
+             checkpointer=f"{settings.mongodb_uri}/{settings.mongodb_db}",
+             think=settings.think, auto_yes=settings.auto_yes)
+
+    def config():
+        return {"configurable": {"thread_id": thread_id},
+                "recursion_limit": settings.recursion_limit}
 
     if args.prompt:
-        run_task(args.prompt, args.model, args.think, args.yes, messages)
+        run_turn(graph, config(), {"messages": [args.prompt]})
         return
 
-    print(f"mini-agent on {args.model} — workspace: {WORKSPACE}")
-    print("type a task, /reset to clear history, /quit to exit\n")
+    log.info("repl_ready", hint="/reset starts a new session, /quit exits")
     while True:
         try:
             line = input("you> ").strip()
         except (EOFError, KeyboardInterrupt):
-            print()
             break
         if not line:
             continue
         if line in ("/quit", "/exit", "/q"):
             break
         if line == "/reset":
-            messages.clear()
-            messages.append({"role": "system", "content": SYSTEM_PROMPT})
-            print("(history cleared)")
+            thread_id = uuid.uuid4().hex[:12]
+            structlog.contextvars.bind_contextvars(session=thread_id)
+            log.info("session_reset")
             continue
-        run_task(line, args.model, args.think, args.yes, messages)
+        try:
+            run_turn(graph, config(), {"messages": [line]})
+        except Exception:
+            log.exception("turn_failed")
 
 
 if __name__ == "__main__":
