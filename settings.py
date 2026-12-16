@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -81,3 +81,12 @@ class AgentSettings(BaseSettings):
         if value and len(value.encode()) < 32:
             raise ValueError("jwt_secret must be empty (auth off) or >= 32 bytes")
         return value
+
+    @model_validator(mode="after")
+    def _api_key_required_when_auth_on(self):
+        # Fail fast at config time: jwt_secret set with an empty api_key would
+        # brick /token (403 for everyone, no way to obtain a credential) while
+        # /health still reports green — a silent outage.
+        if self.jwt_secret and not self.api_key:
+            raise ValueError("api_key is required when jwt_secret is set")
+        return self

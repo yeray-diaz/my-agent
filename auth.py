@@ -48,5 +48,10 @@ def verify_token(token: str, settings: AgentSettings) -> Optional[str]:
 
 
 def checkpoint_thread_id(owner: str, thread_id: str) -> str:
-    """Namespace a public thread_id by its owner so sessions can't be crossed."""
+    """Namespace a public thread_id by its owner so sessions can't be crossed.
+
+    Injectivity: ``owner`` comes from ``TokenIn.sub``, which is constrained to
+    ``[A-Za-z0-9._-]{1,64}`` at mint time — it can never contain the ``:``
+    delimiter, so no two (owner, thread_id) pairs can produce the same key.
+    """
     return f"{owner}:{thread_id}"

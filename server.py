@@ -28,6 +28,7 @@ Run with:
 """
 from __future__ import annotations
 
+import hmac
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -90,9 +91,12 @@ async def get_owner(authorization: str | None = Header(default=None)) -> str:
     settings = app.state.settings
     if not settings.jwt_secret:
         return DEV_OWNER
-    if not authorization or not authorization.startswith("Bearer "):
+    # RFC 9110 §11.1: the auth scheme is case-insensitive ("bearer ..." works
+    # too); split rather than prefix-match.
+    parts = (authorization or "").split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
         raise HTTPException(status_code=401, detail="missing bearer token")
-    sub = verify_token(authorization[len("Bearer "):], settings)
+    sub = verify_token(parts[1], settings)
     if sub is None:
         raise HTTPException(status_code=401, detail="invalid or expired token")
     return sub
@@ -235,7 +239,9 @@ async def issue_token(body: TokenIn,
     if not settings.jwt_secret:
         raise HTTPException(status_code=503,
                             detail="auth not configured (set AGENT_JWT_SECRET)")
-    if not settings.api_key or x_api_key != settings.api_key:
+    # Constant-time compare: `==` short-circuits on the first differing byte,
+    # which is a timing oracle against a long-lived pre-shared secret.
+    if not hmac.compare_digest(x_api_key or "", settings.api_key):
         raise HTTPException(status_code=403, detail="invalid api key")
     token, ttl = create_token(body.sub, settings)
     log.info("token_issued", sub=body.sub, ttl=ttl)

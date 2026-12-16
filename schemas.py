@@ -30,7 +30,10 @@ class ApprovalIn(BaseModel):
 
 
 class TokenIn(BaseModel):
-    sub: str  # the identity (owner) the token is minted for
+    # Constrained so `sub` is safe as the owner half of the checkpoint key
+    # "<owner>:<thread_id>": no ':' (no delimiter collision -> no cross-owner
+    # session read), bounded length, no control characters.
+    sub: str = Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class TokenOut(BaseModel):

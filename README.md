@@ -231,6 +231,20 @@ curl -sX POST http://127.0.0.1:8000/sessions/<thread_id>/messages \
 requester's namespace, so one identity can never read or resume another's
 session — even if they guess the same `thread_id`. Two users posting to
 `/sessions/abc/messages` get two completely separate conversations.
+`sub` is constrained to `[A-Za-z0-9._-]{1,64}` at mint time, so it can never
+contain the `:` delimiter and the namespace composition is injective — no
+two identities can collide on the same checkpoint key.
+
+**Upgrade note:** enabling auth namespaces checkpoint keys. Threads written
+before that (bare `thread_id`) become unreachable afterwards — their history
+is not deleted, just orphaned in MongoDB. No migration for pre-production
+state.
+
+**Token lifecycle:** tokens are stateless JWTs with a TTL
+(`AGENT_JWT_TTL_SECONDS`, default 3600s) and cannot be revoked
+individually. If the API key leaks, already-minted tokens stay valid until
+they expire; the only remediation is rotating `AGENT_JWT_SECRET`, which
+invalidates every token.
 
 Config: `AGENT_JWT_SECRET`, `AGENT_API_KEY`, `AGENT_JWT_TTL_SECONDS` (default
 3600). A non-empty secret shorter than 32 bytes is rejected at startup.
