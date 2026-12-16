@@ -1,4 +1,4 @@
-"""Unit tests for the tool implementations in agent.py.
+"""Unit tests for the tool implementations in tools.py.
 
 Focus: path sandboxing (resolve_path) and each tool's behavior, all run inside
 an isolated temp workspace (see the ``workspace`` fixture).
@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import pytest
 
-import agent
-from agent import (
+import tools
+from tools import (
     resolve_path,
     tool_list_dir,
     tool_read_file,
@@ -48,7 +48,7 @@ def test_truncate_short_unchanged():
 
 
 def test_truncate_long_adds_marker(monkeypatch):
-    monkeypatch.setattr(agent, "MAX_TOOL_OUTPUT", 10)
+    monkeypatch.setattr(tools, "MAX_TOOL_OUTPUT", 10)
     out = truncate("x" * 50)
     assert out.startswith("x" * 10)
     assert "truncated" in out
