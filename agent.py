@@ -97,3 +97,8 @@ def build_graph(settings: AgentSettings, model=None, checkpointer=None):
                         checkpointer=checkpointer)
 
 
+if __name__ == "__main__":
+    raise SystemExit(
+        "agent.py is a library module — run the CLI instead: ./cli.py "
+        "(or: uv run cli.py)"
+    )

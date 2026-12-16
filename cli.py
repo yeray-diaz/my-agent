@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Command-line interface: run the agent from a terminal.
 
 Streams the graph's updates, prompts for shell-command approvals on stdin, and
@@ -18,7 +19,6 @@ import structlog
 from langgraph.types import Command
 
 import agent
-from agent import build_graph
 from logging_config import setup_logging
 from settings import AgentSettings
 import tools
@@ -111,7 +111,7 @@ def main() -> None:
         workspace=str(tools.WORKSPACE),
     )
 
-    graph = build_graph(settings)
+    graph = agent.build_graph(settings)
 
     log = structlog.get_logger()
     log.info("agent_start",
