@@ -1,0 +1,43 @@
+name: PR Review (AI)
+
+# Post an AI review on every pull request. The review logic lives in
+# .github/scripts/pr_review.py, which supports Anthropic or OpenAI (chosen via
+# the REVIEW_PROVIDER repo variable; default anthropic).
+#
+# Required secret (for the chosen provider): ANTHROPIC_API_KEY or OPENAI_API_KEY.
+# Optional repo variables: REVIEW_PROVIDER, REVIEW_MODEL, MAX_DIFF_CHARS.
+# If the secret is missing the job skips with a warning (it does not fail).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read        # check out the repo
+  pull-requests: write  # post the review
+
+jobs:
+  review:
+    name: AI review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Review pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_PROVIDER: ${{ vars.REVIEW_PROVIDER || 'anthropic' }}
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL }}
+          MAX_DIFF_CHARS: ${{ vars.MAX_DIFF_CHARS || '60000' }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: python .github/scripts/pr_review.py
