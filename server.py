@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
+from typing import NamedTuple
 
 import structlog
 from fastapi import FastAPI, HTTPException
 from langgraph.types import Command
+from pydantic import ValidationError
 
 import agent
 from agent import build_graph
@@ -66,11 +68,22 @@ app = FastAPI(title="Qwen4 Agent", version="0.1.0", lifespan=lifespan)
 
 # ---------------------------------------------------------------- core
 
-def run_until_settled(graph, thread_id: str, graph_input):
+class TurnResult(NamedTuple):
+    """What a settled turn produced. A NamedTuple so the fields are
+    self-describing — reordering can't silently swap two values at call
+    sites the way a plain tuple could."""
+
+    response_text: str | None
+    events: list[Event]
+    approvals: list[PendingApproval]
+
+
+def run_until_settled(graph, thread_id: str, graph_input) -> TurnResult:
     """Run the graph until it completes or pauses on an interrupt.
 
-    Returns ``(events, response_text, pending_approvals)`` where events are
-    typed schema models and approvals are ``PendingApproval`` objects.
+    Returns a ``TurnResult`` with the final response text, the stream events
+    as typed schema models, and any pending approvals as ``PendingApproval``
+    objects.
     """
     settings = app.state.settings
     config = {"configurable": {"thread_id": thread_id},
@@ -100,14 +113,16 @@ def run_until_settled(graph, thread_id: str, graph_input):
     for intr in graph.get_state(config).interrupts:
         payload = intr.value if isinstance(intr.value, dict) else {}
         approvals.append(PendingApproval(id=intr.id, command=payload.get("command")))
-    return events, response_text, approvals
+    return TurnResult(response_text=response_text, events=events,
+                      approvals=approvals)
 
 
-def build_result(events, response_text, approvals):
+def build_result(result: TurnResult) -> TurnOut:
     """Build the turn response model: awaiting_approval or complete."""
-    if approvals:
-        return AwaitingApprovalOut(approvals=approvals, events=events)
-    return CompleteOut(response=response_text, events=events)
+    if result.approvals:
+        return AwaitingApprovalOut(approvals=result.approvals,
+                                   events=result.events)
+    return CompleteOut(response=result.response_text, events=result.events)
 
 
 def _bind(session_id: str) -> None:
@@ -120,7 +135,7 @@ def _bind(session_id: str) -> None:
 
 @app.get("/health", response_model=HealthOut)
 def health() -> HealthOut:
-    return HealthOut(status="ok")
+    return HealthOut()
 
 
 @app.post("/sessions", response_model=SessionOut)
@@ -133,31 +148,41 @@ def create_session() -> SessionOut:
 
 
 @app.post("/sessions/{thread_id}/messages", response_model=TurnOut)
-def send_message(thread_id: str, body: MessageIn) -> CompleteOut | AwaitingApprovalOut:
+def send_message(thread_id: str, body: MessageIn) -> TurnOut:
     _bind(thread_id)
     try:
-        events, response_text, approvals = run_until_settled(
+        result = run_until_settled(
             app.state.graph, thread_id, {"messages": [body.message]})
+    except ValidationError:
+        # The response models rejected data we built ourselves: a bug in this
+        # file, not an agent failure — log it distinctly.
+        log.exception("schema_violation")
+        raise HTTPException(status_code=500,
+                            detail="response schema violation")
     except Exception:
         log.exception("turn_failed")
         raise HTTPException(status_code=500, detail="agent turn failed")
-    log.info("turn_awaiting_approval" if approvals else "turn_complete",
-             events=len(events), approvals=len(approvals))
-    return build_result(events, response_text, approvals)
+    log.info("turn_awaiting_approval" if result.approvals else "turn_complete",
+             events=len(result.events), approvals=len(result.approvals))
+    return build_result(result)
 
 
 @app.post("/sessions/{thread_id}/approvals", response_model=TurnOut)
-def resolve_approvals(thread_id: str, body: ApprovalIn) -> CompleteOut | AwaitingApprovalOut:
+def resolve_approvals(thread_id: str, body: ApprovalIn) -> TurnOut:
     _bind(thread_id)
     try:
-        events, response_text, approvals = run_until_settled(
+        result = run_until_settled(
             app.state.graph, thread_id, Command(resume=body.decisions))
+    except ValidationError:
+        log.exception("schema_violation")
+        raise HTTPException(status_code=500,
+                            detail="response schema violation")
     except Exception:
         log.exception("resume_failed")
         raise HTTPException(status_code=500, detail="resume failed")
-    log.info("turn_awaiting_approval" if approvals else "turn_complete",
-             events=len(events), approvals=len(approvals))
-    return build_result(events, response_text, approvals)
+    log.info("turn_awaiting_approval" if result.approvals else "turn_complete",
+             events=len(result.events), approvals=len(result.approvals))
+    return build_result(result)
 
 
 if __name__ == "__main__":

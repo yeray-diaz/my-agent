@@ -3,9 +3,7 @@
 Defining responses as models lets FastAPI validate them, document them in the
 OpenAPI schema (``/docs``), and keep the wire format stable.
 """
-from __future__ import annotations
-
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field
 
@@ -26,12 +24,14 @@ class ApprovalIn(BaseModel):
 class ToolCallEvent(BaseModel):
     type: Literal["tool_call"] = "tool_call"
     tool: str
-    args: dict
+    args: dict[str, Any]
 
 
 class ToolResultEvent(BaseModel):
     type: Literal["tool_result"] = "tool_result"
-    tool: str
+    # ToolMessage.name is Optional[str], so a result may be unnamed; keep
+    # the wire format a superset of the pre-model behavior (raw pass-through).
+    tool: str | None
     result: str
 
 
@@ -42,7 +42,7 @@ Event = Annotated[Union[ToolCallEvent, ToolResultEvent], Field(discriminator="ty
 # ---------------------------------------------------------------- responses
 
 class HealthOut(BaseModel):
-    status: Literal["ok"]
+    status: Literal["ok"] = "ok"
 
 
 class SessionOut(BaseModel):
@@ -51,19 +51,21 @@ class SessionOut(BaseModel):
 
 class PendingApproval(BaseModel):
     id: str
+    # The only interrupt producer (agent.run_command) passes the shell command
+    # from the typed tool arg, so this is always a str (or absent).
     command: str | None = None
 
 
 class CompleteOut(BaseModel):
     status: Literal["complete"] = "complete"
     response: str | None = None
-    events: list[Event] = []
+    events: list[Event] = Field(default_factory=list)
 
 
 class AwaitingApprovalOut(BaseModel):
     status: Literal["awaiting_approval"] = "awaiting_approval"
     approvals: list[PendingApproval]
-    events: list[Event] = []
+    events: list[Event] = Field(default_factory=list)
 
 
 # A turn ends either complete or awaiting approval; discriminated by "status".

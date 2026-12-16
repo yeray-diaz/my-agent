@@ -57,6 +57,10 @@ def test_message_completes_without_tools():
         body = resp.json()
         assert body["status"] == "complete"
         assert body["response"] == "OK"
+        # Exact wire shape: pins the discriminated-union round trip, so a
+        # field dropped by the union serializer fails here.
+        assert set(body) == {"status", "response", "events"}
+        assert body["events"] == []
 
 
 def test_message_then_approval_completes(workspace, monkeypatch):
@@ -69,13 +73,16 @@ def test_message_then_approval_completes(workspace, monkeypatch):
         first = client.post("/sessions/srv-2/messages",
                             json={"message": "run echo srv-hi"}).json()
         assert first["status"] == "awaiting_approval"
+        assert set(first) == {"status", "approvals", "events"}
         interrupt = first["approvals"][0]
+        assert set(interrupt) == {"id", "command"}
         assert interrupt["command"] == "echo srv-hi"
 
         # 2. approve -> resumes and completes
         second = client.post("/sessions/srv-2/approvals",
                              json={"decisions": {interrupt["id"]: True}}).json()
         assert second["status"] == "complete"
+        assert set(second) == {"status", "response", "events"}
         assert "srv-hi" in second["response"]
 
 
