@@ -6,6 +6,7 @@ approval flow are all exercised without Ollama or MongoDB.
 """
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -19,6 +20,33 @@ from settings import AgentSettings
 from fakes import FakeToolModel, final_answer, tool_call
 
 pytestmark = pytest.mark.integration
+
+
+def parse_sse(body: bytes) -> list[dict]:
+    """Parse an SSE body into [{"event": ..., "data": ...}, ...]."""
+    events = []
+    for block in body.decode().split("\n\n"):
+        block = block.strip()
+        if not block:
+            continue
+        event = data = None
+        for line in block.split("\n"):
+            if line.startswith("event: "):
+                event = line[len("event: "):]
+            elif line.startswith("data: "):
+                data = json.loads(line[len("data: "):])
+        if event is not None:
+            events.append({"event": event, "data": data})
+    return events
+
+
+def stream_post(client, url, payload):
+    """POST via the streaming client and return the parsed SSE events."""
+    with client.stream("POST", url, json=payload) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        body = b"".join(resp.iter_bytes())
+    return parse_sse(body)
 
 
 @contextmanager
@@ -120,3 +148,51 @@ def test_session_state_persists_across_messages(workspace, monkeypatch):
         types = [m.type for m in state.values["messages"]]
         assert types.count("human") >= 1
         assert "ai" in types
+
+
+# ---------------------------------------------------------------- SSE
+
+def test_message_stream_sse(workspace, monkeypatch):
+    monkeypatch.setenv("AGENT_AUTO_YES", "true")
+    with client_with([
+        tool_call("list_dir", {"path": "."}),
+        final_answer("streamed OK"),
+    ]) as client:
+        events = stream_post(client, "/sessions/sse-1/messages/stream",
+                             {"message": "list"})
+        kinds = [e["event"] for e in events]
+        assert "tool_call" in kinds
+        assert "tool_result" in kinds
+        status = events[-1]
+        assert status["event"] == "status"
+        assert status["data"]["status"] == "complete"
+        assert status["data"]["response"] == "streamed OK"
+        # The terminal status carries the full event trace, same as the
+        # JSON path (regression: it used to arrive with events: []).
+        data_kinds = [e["type"] for e in status["data"]["events"]]
+        assert "tool_call" in data_kinds
+        assert "tool_result" in data_kinds
+
+
+def test_approval_stream_sse(workspace, monkeypatch):
+    monkeypatch.setenv("AGENT_AUTO_YES", "false")
+    with client_with([
+        tool_call("run_command", {"command": "echo sse-hi"}),
+        final_answer("It printed sse-hi."),
+    ]) as client:
+        # 1. stream a message that needs approval -> pauses.
+        events = stream_post(client, "/sessions/sse-2/messages/stream",
+                             {"message": "run echo sse-hi"})
+        status = events[-1]["data"]
+        assert status["status"] == "awaiting_approval"
+        approval = status["approvals"][0]
+        assert approval["command"] == "echo sse-hi"
+
+        # 2. stream the approval -> resumes and completes.
+        events2 = stream_post(client, "/sessions/sse-2/approvals/stream",
+                              {"decisions": {approval["id"]: True}})
+        kinds2 = [e["event"] for e in events2]
+        assert "tool_result" in kinds2
+        status2 = events2[-1]["data"]
+        assert status2["status"] == "complete"
+        assert "sse-hi" in status2["response"]

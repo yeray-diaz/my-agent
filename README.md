@@ -127,10 +127,16 @@ uv run --project my-agent uvicorn server:app --app-dir my-agent --port 8000
 |---|---|
 | `GET /health` | Liveness check |
 | `POST /sessions` | Generate a fresh `thread_id` (returns `{"thread_id": "..."}`) |
-| `POST /sessions/{thread_id}/messages` | Send a task; runs until the agent finishes **or** needs an approval |
-| `POST /sessions/{thread_id}/approvals` | Approve/deny pending commands (`{"decisions": {"<id>": true}}`) and continue |
+| `POST /sessions/{thread_id}/messages` | Send a task; runs until the agent finishes **or** needs an approval (JSON) |
+| `POST /sessions/{thread_id}/approvals` | Approve/deny pending commands (`{"decisions": {"<id>": true}}`) and continue (JSON) |
+| `POST /sessions/{thread_id}/messages/stream` | Same as `messages`, but returns a live **SSE** stream |
+| `POST /sessions/{thread_id}/approvals/stream` | Same as `approvals`, but returns a live **SSE** stream |
 
-Both endpoints return the same shape:
+The endpoints are **async** and share one agent runner. The JSON variants
+collect the whole turn and return a single result; the `/stream` variants emit
+Server-Sent Events as the agent works.
+
+The JSON endpoints return:
 
 ```json
 // finished
@@ -141,6 +147,34 @@ Both endpoints return the same shape:
  "approvals": [{"id": "ea8c...", "command": "echo hi"}],
  "events": [...]}
 ```
+
+### Streaming (SSE)
+
+The `/stream` endpoints return `text/event-stream`. Each tool call and result
+is emitted as it happens, ending with a terminal `status` event:
+
+```
+event: tool_call
+data: {"type": "tool_call", "tool": "run_command", "args": {"command": "echo hi"}}
+
+event: tool_result
+data: {"type": "tool_result", "tool": "run_command", "result": "exit code: 0\nhi\n"}
+
+event: status
+data: {"status": "complete", "response": "The output was: hi", "events": []}
+```
+
+Watch it live with `curl`:
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/sessions/<thread_id>/messages/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"message": "Use run_command to run: echo hi"}'
+```
+
+The approval flow works the same over SSE: the `messages/stream` call ends with
+a `status` event whose `status` is `awaiting_approval`, then you POST the
+decision to `approvals/stream` to resume.
 
 Example flow:
 
@@ -165,8 +199,8 @@ curl -sX POST http://127.0.0.1:8000/sessions/<thread_id>/approvals \
 Notes:
 - `AGENT_AUTO_YES=true` skips approvals entirely (commands run without pausing).
 - Reuse a `thread_id` to continue a conversation; the checkpoint loads it.
-- Endpoints are synchronous (FastAPI runs them in a threadpool). For high
-  concurrency or streaming, move to async LangGraph + SSE — see next steps.
+- Endpoints are async (LangGraph `astream`), so many turns can be in flight
+  without tying up threads. Use the `/stream` variants to watch a turn live.
 
 ### Safety model
 
@@ -193,7 +227,7 @@ the bundled binary.
 ```bash
 cd ~/Documents/Default Project/my-agent
 
-uv run pytest                 # everything (32 tests, <1s)
+uv run pytest                 # everything (34 tests, <1s)
 uv run pytest -m integration  # only integration tests
 uv run pytest -m "not integration"  # only fast unit tests
 uv run pytest -v               # verbose
@@ -204,10 +238,10 @@ Layout under `tests/`:
 - **Unit** — `test_settings.py` (config loading/validation), `test_tools.py`
   (path sandboxing + each tool). No external services.
 - **Integration** (`-m integration`) — `test_agent.py` (agent loop + the
-  approval/interrupt flow), `test_server.py` (HTTP endpoints). These drive the
-  real graph and tools but inject a **fake model** (`fakes.py`) and an
-  **in-memory checkpointer**, so they stay fast and deterministic — no Ollama,
-  no MongoDB.
+  approval/interrupt flow), `test_server.py` (HTTP + SSE endpoints). These
+  drive the real graph and tools but inject a **fake model** (`fakes.py`) and
+  an **in-memory checkpointer**, so they stay fast and deterministic — no
+  Ollama, no MongoDB.
 
 `build_graph()` accepts optional `model`/`checkpointer` arguments purely for
 this injection; production callers omit them and get the real thing.
