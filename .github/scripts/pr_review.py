@@ -7,10 +7,11 @@ cloud LLM to review it, and posts the result as a PR review comment. Stdlib
 only — no third-party dependencies.
 
 Configuration (environment variables):
-  REVIEW_PROVIDER   "anthropic" or "openai"          (default: anthropic)
+  REVIEW_PROVIDER   "anthropic", "openai" or "openrouter" (default: anthropic)
   REVIEW_MODEL      model id                        (default depends on provider)
-  ANTHROPIC_API_KEY secret — required if provider=anthropic
-  OPENAI_API_KEY    secret — required if provider=openai
+  ANTHROPIC_API_KEY   secret — required if provider=anthropic
+  OPENAI_API_KEY      secret — required if provider=openai
+  OPENROUTER_API_KEY  secret — required if provider=openrouter
   MAX_DIFF_CHARS    truncate the diff to this many chars (default 60000)
   PR_NUMBER         the pull request number          (set by the workflow)
   GITHUB_REPOSITORY owner/repo                      (provided by Actions)
@@ -31,6 +32,11 @@ import urllib.request
 
 ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-4-5"
 OPENAI_DEFAULT_MODEL = "gpt-4o"
+# OpenRouter default: the Qwen4 35B-A3B model (same family as the local model).
+OPENROUTER_DEFAULT_MODEL = "qwen/qwen4-35b-a3b"
+
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 SYSTEM_INSTRUCTIONS = (
     "You are a meticulous senior software engineer performing a code review. "
@@ -100,7 +106,9 @@ def call_anthropic(prompt: str, model: str, api_key: str) -> str:
                    if b.get("type") == "text")
 
 
-def call_openai(prompt: str, model: str, api_key: str) -> str:
+def call_openai_compatible(prompt: str, model: str, api_key: str,
+                           base_url: str) -> str:
+    """Chat-completions call for OpenAI-compatible APIs (OpenAI, OpenRouter)."""
     body = json.dumps({
         "model": model,
         "messages": [
@@ -109,7 +117,7 @@ def call_openai(prompt: str, model: str, api_key: str) -> str:
         ],
     }).encode()
     req = urllib.request.Request(
-        "https://api.openai.com/v1/chat/completions",
+        base_url.rstrip("/") + "/chat/completions",
         data=body,
         headers={"Authorization": f"Bearer {api_key}",
                  "content-type": "application/json"},
@@ -142,6 +150,10 @@ def main() -> int:
         api_key = os.environ.get("OPENAI_API_KEY", "")
         model = os.environ.get("REVIEW_MODEL") or OPENAI_DEFAULT_MODEL
         secret_name = "OPENAI_API_KEY"
+    elif provider == "openrouter":
+        api_key = os.environ.get("OPENROUTER_API_KEY", "")
+        model = os.environ.get("REVIEW_MODEL") or OPENROUTER_DEFAULT_MODEL
+        secret_name = "OPENROUTER_API_KEY"
     else:
         print(f"::error:: unknown REVIEW_PROVIDER '{provider}'", file=sys.stderr)
         return 2
@@ -175,8 +187,12 @@ def main() -> int:
         return 0
 
     try:
-        review = (call_anthropic(prompt, model, api_key) if provider == "anthropic"
-                  else call_openai(prompt, model, api_key))
+        if provider == "anthropic":
+            review = call_anthropic(prompt, model, api_key)
+        elif provider == "openai":
+            review = call_openai_compatible(prompt, model, api_key, OPENAI_BASE_URL)
+        else:  # openrouter
+            review = call_openai_compatible(prompt, model, api_key, OPENROUTER_BASE_URL)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:500]
         print(f"::error:: LLM call failed ({exc.code}): {detail}", file=sys.stderr)

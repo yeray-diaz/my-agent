@@ -1,10 +1,11 @@
 name: PR Review (AI)
 
 # Post an AI review on every pull request. The review logic lives in
-# .github/scripts/pr_review.py, which supports Anthropic or OpenAI (chosen via
-# the REVIEW_PROVIDER repo variable; default anthropic).
+# .github/scripts/pr_review.py, which supports Anthropic, OpenAI, or OpenRouter
+# (chosen via the REVIEW_PROVIDER repo variable; default anthropic).
 #
-# Required secret (for the chosen provider): ANTHROPIC_API_KEY or OPENAI_API_KEY.
+# Required secret (for the chosen provider): ANTHROPIC_API_KEY, OPENAI_API_KEY,
+# or OPENROUTER_API_KEY.
 # Optional repo variables: REVIEW_PROVIDER, REVIEW_MODEL, MAX_DIFF_CHARS.
 # If the secret is missing the job skips with a warning (it does not fail).
 
@@ -40,4 +41,5 @@ jobs:
           MAX_DIFF_CHARS: ${{ vars.MAX_DIFF_CHARS || '60000' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: python .github/scripts/pr_review.py
