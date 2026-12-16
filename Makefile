@@ -32,15 +32,16 @@ test:
 test-unit:
 	uv run pytest -m "not integration" $(PYTEST_ARGS)
 
+# exit code 5 = no tests collected; treat that as a no-op, not a failure,
+# but make it loud in CI logs so a dropped/renamed marker can't pass silently
 test-integration:
-	# exit code 5 = no tests collected; treat that as a no-op, not a failure
-	uv run pytest -m integration $(PYTEST_ARGS) || test $$? -eq 5
+	uv run pytest -m integration $(PYTEST_ARGS) || { [ $$? -eq 5 ] && echo "::warning::no integration tests collected"; }
 
 serve:
 	$(UVICORN) --host $(HOST) --port $(PORT)
 
 dev:
-	$(UVICORN) --host $(HOST) --port $(PORT) --reload
+	$(UVICORN) --host $(HOST) --port $(PORT) --reload --reload-exclude '.venv/*'
 
 # PROMPT is read from the environment (never interpolated by make), so
 # quotes, $vars and backticks in the task text are passed through literally.
