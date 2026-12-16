@@ -24,6 +24,7 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "--strict-markers"
 markers = [
     "integration: exercises several components together (agent loop, HTTP API)",
 ]

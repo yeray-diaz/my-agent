@@ -9,6 +9,10 @@ SERVER := server:app
 HOST   ?= 127.0.0.1
 PORT   ?= 8000
 
+UVICORN := uv run uvicorn $(SERVER)
+# Extra pytest arguments, e.g. make test PYTEST_ARGS="-k foo -x"
+PYTEST_ARGS ?=
+
 help:
 	@echo "my-agent — Qwen4 coding agent on Ollama"
 	@echo ""
@@ -17,28 +21,29 @@ help:
 	@echo "  make test-integration     Run integration tests only"
 	@echo "  make serve                Run the API server on $(HOST):$(PORT)"
 	@echo "  make dev                  Run the API server with auto-reload"
-	@echo "  make run PROMPT=\"task\"    Run the CLI agent (workspace = current dir)"
+	@echo "  make run                  Run the CLI agent: PROMPT=\"task\" make run"
 	@echo ""
-	@echo "Override host/port:  make serve HOST=0.0.0.0 PORT=9000"
+	@echo "Override host/port:  make serve PORT=9000"
+	@echo "                     (bind 0.0.0.0 only on trusted networks — no auth)"
 
 test:
-	uv run pytest
+	uv run pytest $(PYTEST_ARGS)
 
 test-unit:
-	uv run pytest -m "not integration"
+	uv run pytest -m "not integration" $(PYTEST_ARGS)
 
 test-integration:
-	uv run pytest -m integration
+	# exit code 5 = no tests collected; treat that as a no-op, not a failure
+	uv run pytest -m integration $(PYTEST_ARGS) || test $$? -eq 5
 
 serve:
-	uv run uvicorn $(SERVER) --host $(HOST) --port $(PORT)
+	$(UVICORN) --host $(HOST) --port $(PORT)
 
 dev:
-	uv run uvicorn $(SERVER) --host $(HOST) --port $(PORT) --reload
+	$(UVICORN) --host $(HOST) --port $(PORT) --reload
 
+# PROMPT is read from the environment (never interpolated by make), so
+# quotes, $vars and backticks in the task text are passed through literally.
 run:
-	@if [ -z "$(strip $(PROMPT))" ]; then \
-		echo "Usage: make run PROMPT=\"task\"" >&2; \
-		exit 1; \
-	fi
-	uv run $(AGENT) "$(PROMPT)"
+	@test -n "$${PROMPT:-}" || { echo 'Usage: PROMPT="task" make run' >&2; exit 1; }
+	uv run $(AGENT) -- "$$PROMPT"
