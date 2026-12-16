@@ -14,7 +14,7 @@ def _clean_agent_env(monkeypatch):
     """Remove any ambient AGENT_* vars so defaults are deterministic."""
     for key in list(os.environ):
         if key.startswith("AGENT_"):
-            monkeypatch.delenv(key, optional=True)
+            monkeypatch.delenv(key, raising=False)
 
 
 def test_defaults():
