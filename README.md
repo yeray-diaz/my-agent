@@ -2,11 +2,13 @@
 
 A Qwen4 coding agent on Ollama, built on LangGraph:
 
-- **`agent.py`** — the CLI agent (single-shot task or interactive REPL).
+- **`cli.py`** — run the agent from a terminal (single-shot task or REPL).
 - **`server.py`** — FastAPI HTTP server exposing the same agent as an API,
   with sessions and human-in-the-loop command approvals over HTTP.
-- **`tools.py`** — the tool implementations (file I/O, search, shell), shared
-  by both.
+- **`agent.py`** — the agent itself: tool wrappers + graph construction.
+- **`tools.py`** — the tool implementations (file I/O, search, shell).
+- **`prompts.py`** / **`settings.py`** / **`logging_config.py`** — prompt,
+  configuration, and logging.
 
 ## Usage
 
@@ -18,8 +20,8 @@ workspace).
 ```bash
 cd ~/Documents/Default Project
 
-uv run --project my-agent my-agent/agent.py "fix the failing tests"  # single-shot
-uv run --project my-agent my-agent/agent.py                          # interactive REPL
+uv run --project my-agent my-agent/cli.py "fix the failing tests"  # single-shot
+uv run --project my-agent my-agent/cli.py                          # interactive REPL
 ```
 
 (`uv run --project` uses the venv in `my-agent/` but keeps your current
@@ -29,7 +31,7 @@ Two LangGraph features it uses:
 
 - **Checkpointer (sessions, MongoDB)** — every graph step is saved to
   MongoDB so a conversation can be resumed by session name in a new process:
-  `uv run --project my-agent my-agent/agent.py --session work "back to it"`
+  `uv run --project my-agent my-agent/cli.py --session work "back to it"`
 - **`interrupt()` approvals** — `run_command` pauses the graph and waits for
   your approval instead of prompting inside the tool. The process could even
   exit and be resumed later; the pending approval lives in the checkpoint.
@@ -59,7 +61,7 @@ model. Values are resolved in this order (later wins):
 
 ```bash
 # env var override
-AGENT_MONGODB_DB=prod_agents uv run --project my-agent my-agent/agent.py "task"
+AGENT_MONGODB_DB=prod_agents uv run --project my-agent my-agent/cli.py "task"
 
 # or copy .env.example to .env and edit it
 cp my-agent/.env.example .env
@@ -81,14 +83,14 @@ Emitted events: `agent_start`, `tool_call`, `tool_result` (debug),
 
 ```bash
 # readable key-value output (default)
-uv run --project my-agent my-agent/agent.py "task"
+uv run --project my-agent my-agent/cli.py "task"
 
 # one JSON object per line — pipe to jq, a log shipper, etc.
 AGENT_LOG_FORMAT=json AGENT_LOG_LEVEL=DEBUG \
-  uv run --project my-agent my-agent/agent.py "task" | jq -c 'select(.level=="info")'
+  uv run --project my-agent my-agent/cli.py "task" | jq -c 'select(.level=="info")'
 
 # see the model's reasoning and tool results
-AGENT_LOG_LEVEL=DEBUG uv run --project my-agent my-agent/agent.py "task"
+AGENT_LOG_LEVEL=DEBUG uv run --project my-agent my-agent/cli.py "task"
 ```
 
 To add your own events anywhere in the code:

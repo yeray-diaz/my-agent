@@ -4,7 +4,7 @@
 
 .PHONY: help test test-unit test-integration serve dev run check
 
-AGENT := agent.py
+CLI   := cli.py
 HOST  := 127.0.0.1
 PORT  := 8000
 
@@ -37,6 +37,6 @@ dev:
 	uv run uvicorn server:app --host $(HOST) --port $(PORT) --reload
 
 run:
-	uv run $(AGENT) "$(PROMPT)"
+	uv run $(CLI) "$(PROMPT)"
 
 check: test
