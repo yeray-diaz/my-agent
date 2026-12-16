@@ -5,14 +5,23 @@ OpenAPI schema (``/docs``), and keep the wire format stable.
 """
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # ---------------------------------------------------------------- requests
 
 class MessageIn(BaseModel):
-    # Reject empty posts at the door instead of burning a graph run on them.
+    # Reject empty/blank posts at the door instead of burning a graph run
+    # on them. NOTE: wire change vs the pre-model pass-through — blank
+    # messages now get 422 instead of a wasted turn.
     message: str = Field(min_length=1)
+
+    @field_validator("message")
+    @classmethod
+    def _reject_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("message must not be blank")
+        return v
 
 
 class ApprovalIn(BaseModel):

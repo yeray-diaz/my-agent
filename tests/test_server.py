@@ -50,6 +50,14 @@ def test_create_session():
         assert len(body["thread_id"]) == 32  # uuid4().hex
 
 
+def test_blank_messages_rejected_with_422():
+    with client_with([final_answer("OK")]) as client:
+        for blank in ("", "   ", "\n\t"):
+            r = client.post("/sessions/srv-blank/messages",
+                            json={"message": blank})
+            assert r.status_code == 422
+
+
 def test_message_completes_without_tools():
     with client_with([final_answer("OK")]) as client:
         resp = client.post("/sessions/srv-1/messages",
@@ -93,7 +101,7 @@ def test_message_then_approval_completes(workspace, monkeypatch):
         # The tool result came back as a tool_result event.
         result_event = second["events"][0]
         assert result_event["type"] == "tool_result"
-        assert result_event["tool"] in (None, "run_command")
+        assert result_event["tool"] == "run_command"
         assert "exit code: 0" in result_event["result"]
         assert "srv-hi" in result_event["result"]
 

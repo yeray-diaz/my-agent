@@ -27,7 +27,6 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import ResponseValidationError
 from fastapi.responses import JSONResponse
 from langgraph.types import Command
-from pydantic import ValidationError
 
 import agent
 from agent import build_graph
@@ -74,7 +73,9 @@ async def response_validation_error(_: Request,
     # response_model=TurnOut rejected the response at serialization time: a
     # bug in this file, not an agent failure — log it distinctly. (Endpoint-
     # level ValidationError catches cover the construction path instead.)
-    log.exception("schema_violation", errors=exc.errors())
+    # NB: don't log exc.errors() itself — ctx/input values may not be
+    # JSON-renderable and could raise from inside the handler.
+    log.exception("schema_violation", n_errors=len(exc.errors()))
     return JSONResponse(status_code=500,
                         content={"detail": "response schema violation"})
 
@@ -112,12 +113,21 @@ def run_until_settled(graph, thread_id: str, graph_input) -> TurnResult:
                 if msg.type == "ai":
                     for tc in msg.tool_calls or []:
                         log.info("tool_call", tool=tc["name"], args=tc["args"])
-                        events.append(ToolCallEvent(tool=tc["name"], args=tc["args"]))
+                        # Normalize malformed args instead of 500ing the turn.
+                        args = tc["args"] if isinstance(tc["args"], dict) \
+                            else {"raw": str(tc["args"])}
+                        events.append(ToolCallEvent(tool=tc["name"], args=args))
                     if not msg.tool_calls and msg.content:
                         log.info("response", content=msg.content)
-                        # Coerce (e.g. multimodal content blocks) so a rare
-                        # shape degrades instead of turning into a 500.
-                        response_text = str(msg.content)
+                        # Flatten multimodal content blocks to their text
+                        # parts, so the wire stays a clean string.
+                        content = msg.content
+                        if isinstance(content, list):
+                            content = "\n".join(
+                                b.get("text", "") for b in content
+                                if isinstance(b, dict)
+                                and b.get("type") == "text")
+                        response_text = str(content)
                 elif msg.type == "tool":
                     log.debug("tool_result", tool=msg.name,
                               result=str(msg.content)[:500])
@@ -172,14 +182,12 @@ def send_message(thread_id: str, body: MessageIn) -> TurnOut:
     try:
         result = run_until_settled(
             app.state.graph, thread_id, {"messages": [body.message]})
-    except ValidationError:
-        # A schema model rejected graph output while the turn was collected
-        # (events/approvals/response_text). Serialization-time failures of
-        # response_model itself are handled by the handler above.
-        log.exception("schema_violation")
-        raise HTTPException(status_code=500,
-                            detail="response schema violation")
     except Exception:
+        # Deliberately broad: a pydantic ValidationError raised deep inside
+        # the graph (e.g. malformed tool-call args from a small model) is an
+        # agent failure, not a schema bug — don't mislabel it as one.
+        # Serialization failures of response_model are caught by the
+        # ResponseValidationError handler above.
         log.exception("turn_failed")
         raise HTTPException(status_code=500, detail="agent turn failed")
     log.info("turn_awaiting_approval" if result.approvals else "turn_complete",
@@ -193,11 +201,9 @@ def resolve_approvals(thread_id: str, body: ApprovalIn) -> TurnOut:
     try:
         result = run_until_settled(
             app.state.graph, thread_id, Command(resume=body.decisions))
-    except ValidationError:
-        log.exception("schema_violation")
-        raise HTTPException(status_code=500,
-                            detail="response schema violation")
     except Exception:
+        # See send_message: graph-internal ValidationErrors are agent
+        # failures, not schema bugs.
         log.exception("resume_failed")
         raise HTTPException(status_code=500, detail="resume failed")
     log.info("turn_awaiting_approval" if result.approvals else "turn_complete",
