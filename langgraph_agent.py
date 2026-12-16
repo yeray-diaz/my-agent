@@ -28,17 +28,27 @@ from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.types import Command, interrupt
 from pymongo import MongoClient
 
-# Reuse the stdlib tool implementations and helpers from agent.py.
-import agent
-from agent import (
+from logging_config import setup_logging
+from settings import AgentSettings
+from tools import (
+    WORKSPACE,
     tool_list_dir,
     tool_read_file,
     tool_run_command,
     tool_search_files,
     tool_write_file,
 )
-from logging_config import setup_logging
-from settings import AgentSettings
+
+SYSTEM_PROMPT = f"""You are a coding agent working autonomously in the directory {WORKSPACE}.
+You complete tasks by planning your steps and calling tools to read files,
+write code, search, and run commands.
+
+Guidelines:
+- Read a file before you edit it.
+- After making changes, verify them when possible (run tests, run the code).
+- Keep your final answer concise.
+- If a task is ambiguous, make a reasonable assumption and state it.
+"""
 
 # Set by main(); when True, run_command executes without asking.
 AUTO_YES = False
@@ -156,7 +166,7 @@ def build_graph(settings: AgentSettings, model=None, checkpointer=None):
     if checkpointer is None:
         client = MongoClient(settings.mongodb_uri)
         checkpointer = MongoDBSaver(client, db_name=settings.mongodb_db)
-    return create_agent(model, TOOLS, system_prompt=agent.SYSTEM_PROMPT,
+    return create_agent(model, TOOLS, system_prompt=SYSTEM_PROMPT,
                         checkpointer=checkpointer)
 
 
@@ -190,7 +200,7 @@ def main() -> None:
     structlog.contextvars.bind_contextvars(
         session=thread_id,
         model=settings.model,
-        workspace=str(agent.WORKSPACE),
+        workspace=str(WORKSPACE),
     )
 
     graph = build_graph(settings)
