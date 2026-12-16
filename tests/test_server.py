@@ -167,6 +167,11 @@ def test_message_stream_sse(workspace, monkeypatch):
         assert status["event"] == "status"
         assert status["data"]["status"] == "complete"
         assert status["data"]["response"] == "streamed OK"
+        # The terminal status carries the full event trace, same as the
+        # JSON path (regression: it used to arrive with events: []).
+        data_kinds = [e["type"] for e in status["data"]["events"]]
+        assert "tool_call" in data_kinds
+        assert "tool_result" in data_kinds
 
 
 def test_approval_stream_sse(workspace, monkeypatch):

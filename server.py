@@ -154,12 +154,23 @@ def _sse(event: str, data) -> str:
 
 
 async def _sse_stream(graph, thread_id: str, graph_input):
-    """Wrap _aiter_turn as an SSE byte stream."""
+    """Wrap _aiter_turn as an SSE byte stream.
+
+    The terminal ``status`` event carries the same payload as the JSON
+    endpoints, including the accumulated ``events`` trace. Note that the
+    response is already committed to ``200 OK`` once streaming starts, so
+    failures are signalled via an error ``status`` event, not an HTTP 500
+    (an inherent SSE limitation; the JSON endpoints return real 500s).
+    """
+    events = []
     try:
         async for item in _aiter_turn(graph, thread_id, graph_input):
             if isinstance(item, (CompleteOut, AwaitingApprovalOut)):
-                yield _sse("status", item.model_dump())
+                yield _sse("status",
+                           item.model_copy(update={"events": events})
+                           .model_dump())
             else:
+                events.append(item)
                 yield _sse(item.type, item.model_dump())
     except Exception:
         # Deliberately broad: graph-internal ValidationErrors are agent
@@ -179,11 +190,6 @@ async def _collect_turn(graph, thread_id: str, graph_input):
     if status is None:  # defensive: the generator always yields a status
         raise RuntimeError("turn produced no status")
     return events, status.model_copy(update={"events": events})
-
-
-def _config_for(thread_id: str):
-    return {"configurable": {"thread_id": thread_id},
-            "recursion_limit": app.state.settings.recursion_limit}
 
 
 # ---------------------------------------------------------------- endpoints
