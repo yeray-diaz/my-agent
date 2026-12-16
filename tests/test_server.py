@@ -16,6 +16,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 import server
 from agent import build_graph
+from auth import DEV_OWNER, checkpoint_thread_id
 from settings import AgentSettings
 from fakes import FakeToolModel, final_answer, tool_call
 
@@ -142,9 +143,11 @@ def test_session_state_persists_across_messages(workspace, monkeypatch):
         final_answer("First turn done."),
     ]) as client:
         client.post("/sessions/srv-3/messages", json={"message": "list"})
-        # The same thread should now have history in its checkpoint.
+        # The same thread should now have history in its checkpoint. Auth is
+        # disabled here, so the owner is DEV_OWNER and the checkpoint is
+        # namespaced under it.
         state = server.app.state.graph.get_state(
-            {"configurable": {"thread_id": "srv-3"}})
+            {"configurable": {"thread_id": checkpoint_thread_id(DEV_OWNER, "srv-3")}})
         types = [m.type for m in state.values["messages"]]
         assert types.count("human") >= 1
         assert "ai" in types
