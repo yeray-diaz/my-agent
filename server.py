@@ -6,15 +6,20 @@ Sessions are identified by a ``thread_id``. Agent state — including pending
 command approvals — is persisted by the MongoDB checkpointer, so a single turn
 can span multiple requests:
 
-  POST /sessions/{thread_id}/messages        send a task (JSON result)
-  POST /sessions/{thread_id}/messages/stream send a task (SSE stream)
-  POST /sessions/{thread_id}/approvals       approve/deny pending commands (JSON)
+  POST /token                              mint a JWT (gated by the api key)
+  POST /sessions                           generate a fresh thread_id
+  POST /sessions/{thread_id}/messages      send a task (JSON result)
+  POST /sessions/{thread_id}/messages/stream  send a task (SSE stream)
+  POST /sessions/{thread_id}/approvals     approve/deny pending commands (JSON)
   POST /sessions/{thread_id}/approvals/stream approve/deny (SSE stream)
 
-The ``/stream`` variants return ``text/event-stream`` and emit one SSE event per
-tool call / tool result, ending with a terminal ``status`` event. The plain
-variants collect the same run and return a single JSON result. Both share the
-same async generator (``_aiter_turn``).
+Security
+--------
+- Session endpoints require ``Authorization: Bearer <jwt>`` (see ``auth.py``).
+  With an empty ``AGENT_JWT_SECRET`` auth is disabled and all requests act as a
+  single default owner (dev mode).
+- Every checkpoint is namespaced by the token's ``sub`` (owner), so one owner
+  can never read or resume another owner's session.
 
 Request/response shapes are defined as Pydantic models in ``schemas.py``.
 
@@ -28,12 +33,13 @@ import uuid
 from contextlib import asynccontextmanager
 
 import structlog
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from langgraph.types import Command
 
 import agent
 from agent import build_graph
+from auth import DEV_OWNER, checkpoint_thread_id, create_token, verify_token
 from logging_config import setup_logging
 from schemas import (
     ApprovalIn,
@@ -43,6 +49,8 @@ from schemas import (
     MessageIn,
     PendingApproval,
     SessionOut,
+    TokenIn,
+    TokenOut,
     ToolCallEvent,
     ToolResultEvent,
     TurnOut,
@@ -63,25 +71,45 @@ async def lifespan(app: FastAPI):
     app.state.graph = build_graph(settings)
     log.info("server_start", model=settings.model,
              checkpointer=f"{settings.mongodb_uri}/{settings.mongodb_db}",
-             auto_yes=settings.auto_yes)
+             auto_yes=settings.auto_yes,
+             auth_enabled=bool(settings.jwt_secret))
     yield
 
 
 app = FastAPI(title="Qwen4 Agent", version="0.1.0", lifespan=lifespan)
 
 
+# ---------------------------------------------------------------- auth
+
+async def get_owner(authorization: str | None = Header(default=None)) -> str:
+    """Dependency: resolve the requesting owner from the bearer token.
+
+    Returns ``DEV_OWNER`` when auth is disabled (empty ``AGENT_JWT_SECRET``).
+    """
+    settings = app.state.settings
+    if not settings.jwt_secret:
+        return DEV_OWNER
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="missing bearer token")
+    sub = verify_token(authorization[len("Bearer "):], settings)
+    if sub is None:
+        raise HTTPException(status_code=401, detail="invalid or expired token")
+    return sub
+
+
 # ---------------------------------------------------------------- core
 
-async def _aiter_turn(graph, thread_id: str, graph_input):
+async def _aiter_turn(graph, owner: str, thread_id: str, graph_input):
     """Run one turn, yielding typed events then a terminal status model.
 
-    Yields ``ToolCallEvent`` / ``ToolResultEvent`` as the agent works, then a
-    final ``CompleteOut`` or ``AwaitingApprovalOut`` once the graph settles.
+    The checkpoint is addressed under ``owner``'s namespace so sessions cannot
+    be crossed. Yields ``ToolCallEvent`` / ``ToolResultEvent`` as the agent
+    works, then a final ``CompleteOut`` or ``AwaitingApprovalOut``.
     """
     structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(
-        session=thread_id, model=app.state.settings.model)
-    config = {"configurable": {"thread_id": thread_id},
+        session=thread_id, owner=owner, model=app.state.settings.model)
+    config = {"configurable": {"thread_id": checkpoint_thread_id(owner, thread_id)},
               "recursion_limit": app.state.settings.recursion_limit}
     response_text = None
 
@@ -122,10 +150,10 @@ def _sse(event: str, data) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
-async def _sse_stream(graph, thread_id: str, graph_input):
+async def _sse_stream(graph, owner: str, thread_id: str, graph_input):
     """Wrap _aiter_turn as an SSE byte stream."""
     try:
-        async for item in _aiter_turn(graph, thread_id, graph_input):
+        async for item in _aiter_turn(graph, owner, thread_id, graph_input):
             if isinstance(item, (CompleteOut, AwaitingApprovalOut)):
                 yield _sse("status", item.model_dump())
             else:
@@ -135,10 +163,10 @@ async def _sse_stream(graph, thread_id: str, graph_input):
         yield _sse("status", {"status": "error", "detail": "agent turn failed"})
 
 
-async def _collect_turn(graph, thread_id: str, graph_input):
+async def _collect_turn(graph, owner: str, thread_id: str, graph_input):
     """Run _aiter_turn to completion, returning (events, status_model)."""
     events, status = [], None
-    async for item in _aiter_turn(graph, thread_id, graph_input):
+    async for item in _aiter_turn(graph, owner, thread_id, graph_input):
         if isinstance(item, (CompleteOut, AwaitingApprovalOut)):
             status = item
         else:
@@ -148,11 +176,6 @@ async def _collect_turn(graph, thread_id: str, graph_input):
     return events, status.model_copy(update={"events": events})
 
 
-def _config_for(thread_id: str):
-    return {"configurable": {"thread_id": thread_id},
-            "recursion_limit": app.state.settings.recursion_limit}
-
-
 # ---------------------------------------------------------------- endpoints
 
 @app.get("/health", response_model=HealthOut)
@@ -160,19 +183,35 @@ async def health() -> HealthOut:
     return HealthOut(status="ok")
 
 
+@app.post("/token", response_model=TokenOut)
+async def issue_token(body: TokenIn,
+                      x_api_key: str | None = Header(default=None)) -> TokenOut:
+    """Mint a JWT for ``body.sub``, gated by the pre-shared api key."""
+    settings = app.state.settings
+    if not settings.jwt_secret:
+        raise HTTPException(status_code=503,
+                            detail="auth not configured (set AGENT_JWT_SECRET)")
+    if not settings.api_key or x_api_key != settings.api_key:
+        raise HTTPException(status_code=403, detail="invalid api key")
+    token, ttl = create_token(body.sub, settings)
+    log.info("token_issued", sub=body.sub, ttl=ttl)
+    return TokenOut(access_token=token, expires_in=ttl)
+
+
 @app.post("/sessions", response_model=SessionOut)
-async def create_session() -> SessionOut:
+async def create_session(owner: str = Depends(get_owner)) -> SessionOut:
     """Generate a fresh thread_id. Sessions are created lazily: the id is just
     a key, and the checkpoint is written on the first message that uses it."""
     thread_id = uuid.uuid4().hex
-    log.info("session_created", thread_id=thread_id)
+    log.info("session_created", thread_id=thread_id, owner=owner)
     return SessionOut(thread_id=thread_id)
 
 
 @app.post("/sessions/{thread_id}/messages", response_model=TurnOut)
-async def send_message(thread_id: str, body: MessageIn):
+async def send_message(thread_id: str, body: MessageIn,
+                       owner: str = Depends(get_owner)):
     try:
-        _, status = await _collect_turn(app.state.graph, thread_id,
+        _, status = await _collect_turn(app.state.graph, owner, thread_id,
                                         {"messages": [body.message]})
     except Exception:
         log.exception("turn_failed")
@@ -181,9 +220,10 @@ async def send_message(thread_id: str, body: MessageIn):
 
 
 @app.post("/sessions/{thread_id}/approvals", response_model=TurnOut)
-async def resolve_approvals(thread_id: str, body: ApprovalIn):
+async def resolve_approvals(thread_id: str, body: ApprovalIn,
+                            owner: str = Depends(get_owner)):
     try:
-        _, status = await _collect_turn(app.state.graph, thread_id,
+        _, status = await _collect_turn(app.state.graph, owner, thread_id,
                                         Command(resume=body.decisions))
     except Exception:
         log.exception("resume_failed")
@@ -192,17 +232,19 @@ async def resolve_approvals(thread_id: str, body: ApprovalIn):
 
 
 @app.post("/sessions/{thread_id}/messages/stream")
-async def send_message_stream(thread_id: str, body: MessageIn) -> StreamingResponse:
+async def send_message_stream(thread_id: str, body: MessageIn,
+                              owner: str = Depends(get_owner)) -> StreamingResponse:
     return StreamingResponse(
-        _sse_stream(app.state.graph, thread_id, {"messages": [body.message]}),
+        _sse_stream(app.state.graph, owner, thread_id, {"messages": [body.message]}),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/sessions/{thread_id}/approvals/stream")
-async def resolve_approvals_stream(thread_id: str, body: ApprovalIn) -> StreamingResponse:
+async def resolve_approvals_stream(thread_id: str, body: ApprovalIn,
+                                   owner: str = Depends(get_owner)) -> StreamingResponse:
     return StreamingResponse(
-        _sse_stream(app.state.graph, thread_id, Command(resume=body.decisions)),
+        _sse_stream(app.state.graph, owner, thread_id, Command(resume=body.decisions)),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 

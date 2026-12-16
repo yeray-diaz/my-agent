@@ -13,6 +13,7 @@ dependencies = [
     "structlog>=26.1.0",
     "fastapi>=0.168.1",
     "uvicorn[standard]>=0.57.0",
+    "pyjwt>=2.15.1",
 ]
 
 [dependency-groups]

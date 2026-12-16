@@ -21,6 +21,16 @@ class ApprovalIn(BaseModel):
     decisions: dict[str, bool]
 
 
+class TokenIn(BaseModel):
+    sub: str  # the identity (owner) the token is minted for
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+
+
 # ---------------------------------------------------------------- events
 
 class ToolCallEvent(BaseModel):
