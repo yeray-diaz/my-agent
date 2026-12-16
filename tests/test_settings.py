@@ -14,7 +14,10 @@ def _clean_agent_env(monkeypatch):
     """Remove any ambient AGENT_* vars so defaults are deterministic."""
     for key in list(os.environ):
         if key.startswith("AGENT_"):
-            monkeypatch.delenv(key, optional=True)
+            # raising=False: delete if present, never error. (delenv has no
+            # `optional` kwarg; that was a bug that only surfaced when an
+            # AGENT_* var was actually set, e.g. in CI.)
+            monkeypatch.delenv(key, raising=False)
 
 
 def test_defaults():
