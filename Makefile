@@ -4,7 +4,7 @@
 
 .PHONY: help test test-unit test-integration serve dev run
 
-AGENT  := agent.py
+CLI    := cli.py
 SERVER := server:app
 # HOST/PORT are overridable from the command line and the environment; an
 # ambient HOST=0.0.0.0 would expose the (unauthenticated) API — beware.
@@ -56,4 +56,4 @@ export PROMPT
 
 run:
 	@test -n "$${PROMPT:-}" || { echo 'Usage: make run PROMPT="task"  (or PROMPT="task" make run)' >&2; exit 1; }
-	uv run $(AGENT) -- "$$PROMPT"
+	uv run $(CLI) -- "$$PROMPT"
