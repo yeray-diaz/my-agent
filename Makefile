@@ -6,6 +6,8 @@
 
 AGENT  := langgraph_agent.py
 SERVER := server:app
+# HOST/PORT are overridable from the command line and the environment; an
+# ambient HOST=0.0.0.0 would expose the (unauthenticated) API — beware.
 HOST   ?= 127.0.0.1
 PORT   ?= 8000
 
@@ -33,9 +35,11 @@ test-unit:
 	uv run pytest -m "not integration" $(PYTEST_ARGS)
 
 # exit code 5 = no tests collected; treat that as a no-op, not a failure,
-# but make it loud in CI logs so a dropped/renamed marker can't pass silently
+# but warn loudly so a dropped/renamed marker can't pass silently. (Plain
+# text rather than the GHA ::warning:: annotation, which is meaningless
+# elsewhere. --strict-markers already turns marker typos into hard errors.)
 test-integration:
-	uv run pytest -m integration $(PYTEST_ARGS) || { [ $$? -eq 5 ] && echo "::warning::no integration tests collected"; }
+	uv run pytest -m integration $(PYTEST_ARGS) || { [ $$? -eq 5 ] && echo "WARNING: no integration tests collected — check the 'integration' marker"; }
 
 serve:
 	$(UVICORN) --host $(HOST) --port $(PORT)
@@ -43,8 +47,13 @@ serve:
 dev:
 	$(UVICORN) --host $(HOST) --port $(PORT) --reload --reload-exclude '.venv/*'
 
-# PROMPT is read from the environment (never interpolated by make), so
-# quotes, $vars and backticks in the task text are passed through literally.
+# export makes both spellings work: `PROMPT="task" make run` (env form —
+# the value reaches the shell untouched, so quotes, $vars and backticks are
+# literal) and `make run PROMPT="task"` (command-line form — quotes and
+# backticks survive, but note make itself expands $VAR/$(...) references in
+# command-line values, so prefer the env form for prompts containing "$").
+export PROMPT
+
 run:
-	@test -n "$${PROMPT:-}" || { echo 'Usage: PROMPT="task" make run' >&2; exit 1; }
+	@test -n "$${PROMPT:-}" || { echo 'Usage: make run PROMPT="task"  (or PROMPT="task" make run)' >&2; exit 1; }
 	uv run $(AGENT) -- "$$PROMPT"
