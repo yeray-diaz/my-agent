@@ -123,10 +123,13 @@ def run_until_settled(graph, thread_id: str, graph_input) -> TurnResult:
                         # parts, so the wire stays a clean string.
                         content = msg.content
                         if isinstance(content, list):
-                            content = "\n".join(
+                            text = "\n".join(
                                 b.get("text", "") for b in content
                                 if isinstance(b, dict)
                                 and b.get("type") == "text")
+                            # No text blocks (e.g. image-only message): keep
+                            # the raw form rather than silently dropping it.
+                            content = text if text else content
                         response_text = str(content)
                 elif msg.type == "tool":
                     log.debug("tool_result", tool=msg.name,
