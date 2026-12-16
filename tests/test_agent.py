@@ -10,8 +10,8 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-import langgraph_agent
-from langgraph_agent import build_graph
+import agent
+from agent import build_graph
 from settings import AgentSettings
 from fakes import FakeToolModel, final_answer, tool_call
 
@@ -31,7 +31,7 @@ def drive(graph, config, graph_input):
 
 
 def test_tool_loop_ends_with_final_answer(workspace, monkeypatch):
-    monkeypatch.setattr(langgraph_agent, "AUTO_YES", True)
+    monkeypatch.setattr(agent, "AUTO_YES", True)
     graph = make_graph([
         tool_call("list_dir", {"path": "."}),
         final_answer("All done."),
@@ -47,7 +47,7 @@ def test_tool_loop_ends_with_final_answer(workspace, monkeypatch):
 
 
 def test_approval_flow_pause_and_resume(workspace, monkeypatch):
-    monkeypatch.setattr(langgraph_agent, "AUTO_YES", False)
+    monkeypatch.setattr(agent, "AUTO_YES", False)
     graph = make_graph([
         tool_call("run_command", {"command": "echo approved-hi"}),
         final_answer("The command printed approved-hi."),
@@ -69,7 +69,7 @@ def test_approval_flow_pause_and_resume(workspace, monkeypatch):
 
 
 def test_approval_flow_denied(workspace, monkeypatch):
-    monkeypatch.setattr(langgraph_agent, "AUTO_YES", False)
+    monkeypatch.setattr(agent, "AUTO_YES", False)
     graph = make_graph([
         tool_call("run_command", {"command": "echo nope"}),
         final_answer("Okay, I won't run it."),

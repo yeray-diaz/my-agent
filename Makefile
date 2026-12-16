@@ -4,7 +4,7 @@
 
 .PHONY: help test test-unit test-integration serve dev run
 
-AGENT  := langgraph_agent.py
+AGENT  := agent.py
 SERVER := server:app
 # HOST/PORT are overridable from the command line and the environment; an
 # ambient HOST=0.0.0.0 would expose the (unauthenticated) API — beware.
