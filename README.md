@@ -58,6 +58,9 @@ model. Values are resolved in this order (later wins):
 | `mongodb_db` | `AGENT_MONGODB_DB` | `my_agent` | Checkpoint database |
 | `log_format` | `AGENT_LOG_FORMAT` | `console` | `console` (readable) or `json` (one JSON object per line) |
 | `log_level` | `AGENT_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
+| `jwt_secret` | `AGENT_JWT_SECRET` | *(empty)* | HMAC key; empty disables auth. Must be ≥ 32 bytes if set |
+| `jwt_ttl_seconds` | `AGENT_JWT_TTL_SECONDS` | `3600` | Issued-token lifetime |
+| `api_key` | `AGENT_API_KEY` | *(empty)* | Pre-shared key required to mint tokens at `/token` |
 
 ```bash
 # env var override
@@ -125,16 +128,18 @@ uv run --project my-agent uvicorn server:app --app-dir my-agent --port 8000
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | Liveness check |
+| `GET /health` | Liveness check (public) |
+| `POST /token` | Mint a JWT, gated by `X-API-Key` |
 | `POST /sessions` | Generate a fresh `thread_id` (returns `{"thread_id": "..."}`) |
 | `POST /sessions/{thread_id}/messages` | Send a task; runs until the agent finishes **or** needs an approval (JSON) |
 | `POST /sessions/{thread_id}/approvals` | Approve/deny pending commands (`{"decisions": {"<id>": true}}`) and continue (JSON) |
 | `POST /sessions/{thread_id}/messages/stream` | Same as `messages`, but returns a live **SSE** stream |
 | `POST /sessions/{thread_id}/approvals/stream` | Same as `approvals`, but returns a live **SSE** stream |
 
-The endpoints are **async** and share one agent runner. The JSON variants
-collect the whole turn and return a single result; the `/stream` variants emit
-Server-Sent Events as the agent works.
+All `/sessions*` endpoints require `Authorization: Bearer <jwt>` when auth is
+enabled (see [Auth](#auth--session-isolation)). The endpoints are **async** and
+share one agent runner. The JSON variants collect the whole turn and return a
+single result; the `/stream` variants emit Server-Sent Events as the agent works.
 
 The JSON endpoints return:
 
@@ -201,6 +206,48 @@ Notes:
 - Reuse a `thread_id` to continue a conversation; the checkpoint loads it.
 - Endpoints are async (LangGraph `astream`), so many turns can be in flight
   without tying up threads. Use the `/stream` variants to watch a turn live.
+
+### Auth & session isolation
+
+Set `AGENT_JWT_SECRET` (≥ 32 bytes) and `AGENT_API_KEY` to turn auth on. With
+an empty `AGENT_JWT_SECRET`, auth is **disabled** and every request acts as a
+single default owner (fine for local dev).
+
+```bash
+# 1. mint a token for an identity ("alice"), using the api key
+curl -sX POST http://127.0.0.1:8000/token \
+  -H 'Content-Type: application/json' -H "X-API-Key: $AGENT_API_KEY" \
+  -d '{"sub": "alice"}'
+# -> {"access_token": "...", "token_type": "bearer", "expires_in": 3600}
+
+# 2. use it on the session endpoints
+curl -sX POST http://127.0.0.1:8000/sessions/<thread_id>/messages \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer <token>' \
+  -d '{"message": "..."}'
+```
+
+**Per-session isolation:** every checkpoint is namespaced by the token's `sub`
+(`<owner>:<thread_id>`). The graph is only ever addressed under the
+requester's namespace, so one identity can never read or resume another's
+session — even if they guess the same `thread_id`. Two users posting to
+`/sessions/abc/messages` get two completely separate conversations.
+`sub` is constrained to `[A-Za-z0-9._-]{1,64}` at mint time, so it can never
+contain the `:` delimiter and the namespace composition is injective — no
+two identities can collide on the same checkpoint key.
+
+**Upgrade note:** enabling auth namespaces checkpoint keys. Threads written
+before that (bare `thread_id`) become unreachable afterwards — their history
+is not deleted, just orphaned in MongoDB. No migration for pre-production
+state.
+
+**Token lifecycle:** tokens are stateless JWTs with a TTL
+(`AGENT_JWT_TTL_SECONDS`, default 3600s) and cannot be revoked
+individually. If the API key leaks, already-minted tokens stay valid until
+they expire; the only remediation is rotating `AGENT_JWT_SECRET`, which
+invalidates every token.
+
+Config: `AGENT_JWT_SECRET`, `AGENT_API_KEY`, `AGENT_JWT_TTL_SECONDS` (default
+3600). A non-empty secret shorter than 32 bytes is rejected at startup.
 
 ### Safety model
 

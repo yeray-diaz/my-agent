@@ -29,6 +29,19 @@ class ApprovalIn(BaseModel):
     decisions: dict[str, bool]
 
 
+class TokenIn(BaseModel):
+    # Constrained so `sub` is safe as the owner half of the checkpoint key
+    # "<owner>:<thread_id>": no ':' (no delimiter collision -> no cross-owner
+    # session read), bounded length, no control characters.
+    sub: str = Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+
+
 # ---------------------------------------------------------------- events
 
 class ToolCallEvent(BaseModel):
