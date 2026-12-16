@@ -111,13 +111,7 @@ def test_search_files_no_match(workspace):
 
 # ---------------------------------------------------------------- run_command
 
-def test_run_command_approved(workspace):
-    out = tool_run_command({"command": "echo hello"}, lambda cmd: True)
+def test_run_command(workspace):
+    out = tool_run_command({"command": "echo hello"})
     assert "hello" in out
     assert "exit code: 0" in out
-
-
-def test_run_command_denied(workspace):
-    out = tool_run_command({"command": "echo hello"}, lambda cmd: False)
-    assert "did not approve" in out
-    assert "hello" not in out.split("did not approve")[0]

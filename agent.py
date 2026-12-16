@@ -28,10 +28,10 @@ from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.types import Command, interrupt
 from pymongo import MongoClient
 
+import tools
 from logging_config import setup_logging
 from settings import AgentSettings
 from tools import (
-    WORKSPACE,
     tool_list_dir,
     tool_read_file,
     tool_run_command,
@@ -39,7 +39,11 @@ from tools import (
     tool_write_file,
 )
 
-SYSTEM_PROMPT = f"""You are a coding agent working autonomously in the directory {WORKSPACE}.
+def system_prompt() -> str:
+    """Build the system prompt. Reads tools.WORKSPACE lazily so a repointed
+    workspace (e.g. monkeypatched in tests) is reflected rather than frozen
+    at import time."""
+    return f"""You are a coding agent working autonomously in the directory {tools.WORKSPACE}.
 You complete tasks by planning your steps and calling tools to read files,
 write code, search, and run commands.
 
@@ -90,7 +94,7 @@ def run_command(command: str) -> str:
         if not approved:
             return ("Error: the user did not approve this command. "
                     "Do not retry the same command; find another approach.")
-    return tool_run_command({"command": command}, lambda cmd: True)
+    return tool_run_command({"command": command})
 
 
 TOOLS = [read_file, write_file, list_dir, search_files, run_command]
@@ -166,7 +170,7 @@ def build_graph(settings: AgentSettings, model=None, checkpointer=None):
     if checkpointer is None:
         client = MongoClient(settings.mongodb_uri)
         checkpointer = MongoDBSaver(client, db_name=settings.mongodb_db)
-    return create_agent(model, TOOLS, system_prompt=SYSTEM_PROMPT,
+    return create_agent(model, TOOLS, system_prompt=system_prompt(),
                         checkpointer=checkpointer)
 
 
@@ -200,7 +204,7 @@ def main() -> None:
     structlog.contextvars.bind_contextvars(
         session=thread_id,
         model=settings.model,
-        workspace=str(WORKSPACE),
+        workspace=str(tools.WORKSPACE),
     )
 
     graph = build_graph(settings)

@@ -30,6 +30,13 @@ def drive(graph, config, graph_input):
         pass
 
 
+def test_system_prompt_reflects_patched_workspace(workspace):
+    # Regression: the system prompt used to be frozen at import time from a
+    # by-value WORKSPACE copy, ignoring monkeypatched tools.WORKSPACE.
+    prompt = agent.system_prompt()
+    assert str(workspace) in prompt
+
+
 def test_tool_loop_ends_with_final_answer(workspace, monkeypatch):
     monkeypatch.setattr(agent, "AUTO_YES", True)
     graph = make_graph([

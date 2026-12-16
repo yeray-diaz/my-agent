@@ -1,8 +1,10 @@
 """Tool implementations for the coding agent.
 
-Pure functions with no LangChain dependency, so they can be unit-tested and
-reused anywhere. Paths are sandboxed to the workspace (``WORKSPACE``): anything
-that resolves outside it is rejected by ``resolve_path``.
+Self-contained functions with no LangChain dependency, so they can be
+unit-tested and reused anywhere. Paths are sandboxed to the workspace
+(``WORKSPACE``): anything that resolves outside it is rejected by
+``resolve_path``. Command approval is *not* done here — the graph's
+``interrupt()`` handles it before the tool runs (see ``agent.py``).
 """
 from __future__ import annotations
 
@@ -99,11 +101,8 @@ def tool_search_files(args: dict) -> str:
     return truncate("\n".join(hits))
 
 
-def tool_run_command(args: dict, confirm) -> str:
+def tool_run_command(args: dict) -> str:
     cmd = args["command"]
-    if not confirm(cmd):
-        return ("Error: the user did not approve this command. "
-                "Do not retry the same command; find another approach.")
     try:
         proc = subprocess.run(cmd, shell=True, cwd=WORKSPACE,
                               capture_output=True, text=True, timeout=CMD_TIMEOUT)
