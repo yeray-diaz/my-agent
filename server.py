@@ -24,8 +24,8 @@ from fastapi import FastAPI, HTTPException
 from langgraph.types import Command
 from pydantic import BaseModel
 
-import langgraph_agent
-from langgraph_agent import build_graph
+import agent
+from agent import build_graph
 from logging_config import setup_logging
 from settings import AgentSettings
 
@@ -49,7 +49,7 @@ class ApprovalIn(BaseModel):
 async def lifespan(app: FastAPI):
     settings = AgentSettings()
     setup_logging(settings.log_format, settings.log_level)
-    langgraph_agent.AUTO_YES = settings.auto_yes
+    agent.AUTO_YES = settings.auto_yes
     app.state.settings = settings
     app.state.graph = build_graph(settings)
     log.info("server_start", model=settings.model,

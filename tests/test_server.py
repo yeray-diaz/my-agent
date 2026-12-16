@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 
 import server
-from langgraph_agent import build_graph
+from agent import build_graph
 from settings import AgentSettings
 from fakes import FakeToolModel, final_answer, tool_call
 

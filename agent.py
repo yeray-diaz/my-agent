@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LangGraph version of the Qwen4 coding agent — with checkpointer + interrupt.
+Qwen4 coding agent on Ollama, built on LangGraph — with checkpointer + interrupt.
 
 - Checkpointer (MongoDB): the graph's full state is saved after every step, so
   conversations persist and can be resumed by thread id (--session).
@@ -10,8 +10,8 @@ LangGraph version of the Qwen4 coding agent — with checkpointer + interrupt.
   .env, AGENT_* environment variables, or CLI flags.
 
 Usage (from the directory the agent should work in):
-  uv run --project my-agent my-agent/langgraph_agent.py "your task here"
-  uv run --project my-agent my-agent/langgraph_agent.py --session work
+  uv run --project my-agent my-agent/agent.py "your task here"
+  uv run --project my-agent my-agent/agent.py --session work
   ...add --yes / --think off as needed
 """
 from __future__ import annotations

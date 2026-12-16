@@ -1,44 +1,35 @@
 # my-agent
 
-The same Qwen4 coding agent on Ollama, in three forms:
+A Qwen4 coding agent on Ollama, built on LangGraph:
 
-1. **`agent.py`** — stdlib-only reference implementation (no dependencies).
-2. **`langgraph_agent.py`** — LangGraph/LangChain CLI reusing the same tools,
-   for when you want the framework your team uses.
-3. **`server.py`** — FastAPI HTTP server exposing the LangGraph agent as an
-   API, with sessions and human-in-the-loop command approvals over HTTP.
+- **`agent.py`** — the CLI agent (single-shot task or interactive REPL).
+- **`server.py`** — FastAPI HTTP server exposing the same agent as an API,
+  with sessions and human-in-the-loop command approvals over HTTP.
+- **`tools.py`** — the tool implementations (file I/O, search, shell), shared
+  by both.
 
 ## Usage
 
-Run either from the directory you want the agent to work in (that becomes
-its workspace).
+Run from the directory you want the agent to work in (that becomes its
+workspace).
 
-### Stdlib version
-
-```bash
-cd ~/Documents/Default Project
-
-python3 my-agent/agent.py "fix the failing tests"   # single-shot task
-python3 my-agent/agent.py                           # interactive REPL
-```
-
-### LangGraph version
+### CLI
 
 ```bash
 cd ~/Documents/Default Project
 
-uv run --project my-agent my-agent/langgraph_agent.py "fix the failing tests"
-uv run --project my-agent my-agent/langgraph_agent.py   # interactive REPL
+uv run --project my-agent my-agent/agent.py "fix the failing tests"  # single-shot
+uv run --project my-agent my-agent/agent.py                          # interactive REPL
 ```
 
 (`uv run --project` uses the venv in `my-agent/` but keeps your current
 directory as the workspace.)
 
-Two LangGraph features it uses that the stdlib version can't:
+Two LangGraph features it uses:
 
 - **Checkpointer (sessions, MongoDB)** — every graph step is saved to
   MongoDB so a conversation can be resumed by session name in a new process:
-  `uv run --project my-agent my-agent/langgraph_agent.py --session work "back to it"`
+  `uv run --project my-agent my-agent/agent.py --session work "back to it"`
 - **`interrupt()` approvals** — `run_command` pauses the graph and waits for
   your approval instead of prompting inside the tool. The process could even
   exit and be resumed later; the pending approval lives in the checkpoint.
@@ -68,7 +59,7 @@ model. Values are resolved in this order (later wins):
 
 ```bash
 # env var override
-AGENT_MONGODB_DB=prod_agents uv run --project my-agent my-agent/langgraph_agent.py "task"
+AGENT_MONGODB_DB=prod_agents uv run --project my-agent my-agent/agent.py "task"
 
 # or copy .env.example to .env and edit it
 cp my-agent/.env.example .env
@@ -90,14 +81,14 @@ Emitted events: `agent_start`, `tool_call`, `tool_result` (debug),
 
 ```bash
 # readable key-value output (default)
-uv run --project my-agent my-agent/langgraph_agent.py "task"
+uv run --project my-agent my-agent/agent.py "task"
 
 # one JSON object per line — pipe to jq, a log shipper, etc.
 AGENT_LOG_FORMAT=json AGENT_LOG_LEVEL=DEBUG \
-  uv run --project my-agent my-agent/langgraph_agent.py "task" | jq -c 'select(.level=="info")'
+  uv run --project my-agent my-agent/agent.py "task" | jq -c 'select(.level=="info")'
 
 # see the model's reasoning and tool results
-AGENT_LOG_LEVEL=DEBUG uv run --project my-agent my-agent/langgraph_agent.py "task"
+AGENT_LOG_LEVEL=DEBUG uv run --project my-agent my-agent/agent.py "task"
 ```
 
 To add your own events anywhere in the code:
@@ -180,8 +171,8 @@ Notes:
 - File tools are sandboxed to the workspace (paths escaping it are rejected).
 - `run_command` asks for confirmation each time, unless `--yes` is passed
   (in non-interactive mode it refuses unless `--yes` is given).
-- Tool output is truncated to keep context bounded; the loop stops after 40
-  turns.
+- Tool output is truncated to keep context bounded; the graph stops at
+  `AGENT_RECURSION_LIMIT` supersteps (default 60).
 
 ## How it works
 

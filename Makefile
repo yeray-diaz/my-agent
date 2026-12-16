@@ -4,7 +4,7 @@
 
 .PHONY: help test test-unit test-integration serve dev run check
 
-AGENT := langgraph_agent.py
+AGENT := agent.py
 HOST  := 127.0.0.1
 PORT  := 8000
 

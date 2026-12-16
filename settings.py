@@ -6,13 +6,13 @@ order of priority:
 1. defaults defined here
 2. a ``.env`` file in the working directory
 3. environment variables (prefixed ``AGENT_``)
-4. command-line flags (applied in ``langgraph_agent.main``)
+4. command-line flags (applied in ``agent.main``)
 
 Example::
 
     AGENT_MODEL=qwen4:35b-a3b-dflash2-nvfp4 \\
     AGENT_MONGODB_URI=mongodb://localhost:27017 \\
-    uv run --project my-agent my-agent/langgraph_agent.py "task"
+    uv run --project my-agent my-agent/agent.py "task"
 """
 from __future__ import annotations
 

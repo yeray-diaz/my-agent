@@ -8,7 +8,7 @@ Call ``setup_logging()`` once at startup, then get loggers anywhere with::
 
 Every event can carry context bound earlier with
 ``structlog.contextvars.bind_contextvars(...)`` (we bind session, model, and
-workspace in ``langgraph_agent.main``).
+workspace in ``agent.main``).
 """
 from __future__ import annotations
 
