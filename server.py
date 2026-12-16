@@ -11,6 +11,8 @@ can span multiple requests:
   POST /sessions/{thread_id}/approvals   approve/deny pending commands, then
                                          continue (same response shape)
 
+Request/response shapes are defined as Pydantic models in ``schemas.py``.
+
 Run with:
   uv run --project my-agent uvicorn server:app --app-dir my-agent --port 8000
 """
@@ -22,25 +24,26 @@ from contextlib import asynccontextmanager
 import structlog
 from fastapi import FastAPI, HTTPException
 from langgraph.types import Command
-from pydantic import BaseModel
 
 import agent
 from agent import build_graph
 from logging_config import setup_logging
+from schemas import (
+    ApprovalIn,
+    AwaitingApprovalOut,
+    CompleteOut,
+    Event,
+    HealthOut,
+    MessageIn,
+    PendingApproval,
+    SessionOut,
+    ToolCallEvent,
+    ToolResultEvent,
+    TurnOut,
+)
 from settings import AgentSettings
 
 log = structlog.get_logger()
-
-
-# ---------------------------------------------------------------- requests
-
-class MessageIn(BaseModel):
-    message: str
-
-
-class ApprovalIn(BaseModel):
-    # Maps interrupt id -> approved (true) / denied (false).
-    decisions: dict[str, bool]
 
 
 # ---------------------------------------------------------------- app setup
@@ -66,12 +69,13 @@ app = FastAPI(title="Qwen4 Agent", version="0.1.0", lifespan=lifespan)
 def run_until_settled(graph, thread_id: str, graph_input):
     """Run the graph until it completes or pauses on an interrupt.
 
-    Returns ``(response_text, events, pending_approvals)``.
+    Returns ``(events, response_text, pending_approvals)`` where events are
+    typed schema models and approvals are ``PendingApproval`` objects.
     """
     settings = app.state.settings
     config = {"configurable": {"thread_id": thread_id},
               "recursion_limit": settings.recursion_limit}
-    events: list[dict] = []
+    events: list[Event] = []
     response_text = None
 
     for step in graph.stream(graph_input, stream_mode="updates", config=config):
@@ -82,29 +86,28 @@ def run_until_settled(graph, thread_id: str, graph_input):
                 if msg.type == "ai":
                     for tc in msg.tool_calls or []:
                         log.info("tool_call", tool=tc["name"], args=tc["args"])
-                        events.append({"type": "tool_call", "tool": tc["name"],
-                                       "args": tc["args"]})
+                        events.append(ToolCallEvent(tool=tc["name"], args=tc["args"]))
                     if not msg.tool_calls and msg.content:
                         log.info("response", content=msg.content)
                         response_text = msg.content
                 elif msg.type == "tool":
                     log.debug("tool_result", tool=msg.name,
                               result=str(msg.content)[:500])
-                    events.append({"type": "tool_result", "tool": msg.name,
-                                   "result": str(msg.content)[:500]})
+                    events.append(ToolResultEvent(tool=msg.name,
+                                                  result=str(msg.content)[:500]))
 
-    approvals = []
+    approvals: list[PendingApproval] = []
     for intr in graph.get_state(config).interrupts:
         payload = intr.value if isinstance(intr.value, dict) else {}
-        approvals.append({"id": intr.id, "command": payload.get("command")})
-    return response_text, events, approvals
+        approvals.append(PendingApproval(id=intr.id, command=payload.get("command")))
+    return events, response_text, approvals
 
 
-def result_payload(response_text, events, approvals) -> dict:
+def build_result(events, response_text, approvals):
+    """Build the turn response model: awaiting_approval or complete."""
     if approvals:
-        return {"status": "awaiting_approval", "approvals": approvals,
-                "events": events}
-    return {"status": "complete", "response": response_text, "events": events}
+        return AwaitingApprovalOut(approvals=approvals, events=events)
+    return CompleteOut(response=response_text, events=events)
 
 
 def _bind(session_id: str) -> None:
@@ -115,46 +118,46 @@ def _bind(session_id: str) -> None:
 
 # ---------------------------------------------------------------- endpoints
 
-@app.get("/health")
-def health() -> dict:
-    return {"status": "ok"}
+@app.get("/health", response_model=HealthOut)
+def health() -> HealthOut:
+    return HealthOut(status="ok")
 
 
-@app.post("/sessions")
-def create_session() -> dict:
+@app.post("/sessions", response_model=SessionOut)
+def create_session() -> SessionOut:
     """Generate a fresh thread_id. Sessions are created lazily: the id is just
     a key, and the checkpoint is written on the first message that uses it."""
     thread_id = uuid.uuid4().hex
     log.info("session_created", thread_id=thread_id)
-    return {"thread_id": thread_id}
+    return SessionOut(thread_id=thread_id)
 
 
-@app.post("/sessions/{thread_id}/messages")
-def send_message(thread_id: str, body: MessageIn) -> dict:
+@app.post("/sessions/{thread_id}/messages", response_model=TurnOut)
+def send_message(thread_id: str, body: MessageIn) -> CompleteOut | AwaitingApprovalOut:
     _bind(thread_id)
     try:
-        response_text, events, approvals = run_until_settled(
+        events, response_text, approvals = run_until_settled(
             app.state.graph, thread_id, {"messages": [body.message]})
     except Exception:
         log.exception("turn_failed")
         raise HTTPException(status_code=500, detail="agent turn failed")
     log.info("turn_awaiting_approval" if approvals else "turn_complete",
              events=len(events), approvals=len(approvals))
-    return result_payload(response_text, events, approvals)
+    return build_result(events, response_text, approvals)
 
 
-@app.post("/sessions/{thread_id}/approvals")
-def resolve_approvals(thread_id: str, body: ApprovalIn) -> dict:
+@app.post("/sessions/{thread_id}/approvals", response_model=TurnOut)
+def resolve_approvals(thread_id: str, body: ApprovalIn) -> CompleteOut | AwaitingApprovalOut:
     _bind(thread_id)
     try:
-        response_text, events, approvals = run_until_settled(
+        events, response_text, approvals = run_until_settled(
             app.state.graph, thread_id, Command(resume=body.decisions))
     except Exception:
         log.exception("resume_failed")
         raise HTTPException(status_code=500, detail="resume failed")
     log.info("turn_awaiting_approval" if approvals else "turn_complete",
              events=len(events), approvals=len(approvals))
-    return result_payload(response_text, events, approvals)
+    return build_result(events, response_text, approvals)
 
 
 if __name__ == "__main__":
